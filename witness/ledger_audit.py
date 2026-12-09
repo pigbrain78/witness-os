@@ -51,11 +51,21 @@ def audit_events(events: List[Dict[str, Any]]) -> AuditResult:
 
     Each event needs: seq, event_id, timestamp, type, payload,
     prev_hash, event_hash. Checks linkage (prev_hash == previous
-    event_hash) and recomputes every event hash.
+    event_hash), recomputes every event hash, and additionally
+    rejects non-monotonic seq, missing fields, and non-dict payloads
+    (a tamper that deletes or reorders rows is a deny, not a pass).
     """
     prev = GENESIS_PREV
+    last_seq = 0
     for ev in events:
         seq = ev.get("seq")
+        if seq is None or not isinstance(seq, int) or seq <= last_seq:
+            return AuditResult(ok=False, events=len(events), first_bad_seq=seq, detail=f"event seq {seq}: sequence is not strictly increasing")
+        last_seq = seq
+        if not ev.get("event_id") or not ev.get("timestamp") or not ev.get("type"):
+            return AuditResult(ok=False, events=len(events), first_bad_seq=seq, detail=f"event seq {seq}: missing event_id/timestamp/type")
+        if not isinstance(ev.get("payload"), dict):
+            return AuditResult(ok=False, events=len(events), first_bad_seq=seq, detail=f"event seq {seq}: payload is not a JSON object")
         body = {
             "event_id": ev.get("event_id"),
             "timestamp": ev.get("timestamp"),

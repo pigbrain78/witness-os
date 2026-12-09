@@ -5,6 +5,11 @@ step 5). NexusOne is imported read-only via sys.path — this package
 never modifies it. The append is FAIL-SOFT: if the ledger is
 unavailable, the verdict is still reported and the failure is
 named; a ledger problem must never suppress a verdict.
+
+Backend selection: the NexusOne SQLiteBackend is PRIMARY. Only if
+that import fails does the vendored stdlib-only copy in
+witness/sqlite_backend.py engage (same events schema and hash
+recipe, so either backend's chain verifies under ledger_audit).
 """
 
 from __future__ import annotations
@@ -23,6 +28,26 @@ def default_ledger_path() -> Path:
     return _DEFAULT_LEDGER
 
 
+def _load_backend_class():
+    """Load the ledger backend class: NexusOne first, vendored fallback.
+
+    Raises only if neither backend can be imported.
+    """
+    try:
+        if str(_NEXUSONE_HOME) not in sys.path:
+            sys.path.insert(0, str(_NEXUSONE_HOME))
+        from nexus_one.memory import SQLiteBackend
+
+        return SQLiteBackend
+    except ImportError:
+        # NexusOne unavailable: fall back to the vendored stdlib-only
+        # copy (same schema and hash recipe). Any other import error
+        # is a real failure, not a missing NexusOne, so it propagates.
+        from witness.sqlite_backend import SQLiteBackend
+
+        return SQLiteBackend
+
+
 def append_verdict(
     verdict: Verdict,
     ledger_path: str | Path | None = None,
@@ -36,11 +61,9 @@ def append_verdict(
     """
     path = Path(ledger_path) if ledger_path is not None else _DEFAULT_LEDGER
     try:
-        if str(_NEXUSONE_HOME) not in sys.path:
-            sys.path.insert(0, str(_NEXUSONE_HOME))
-        from nexus_one.memory import SQLiteBackend
+        SQLiteBackend = _load_backend_class()
     except Exception as exc:  # pragma: no cover - import failure path
-        return False, f"ledger unavailable: could not import NexusOne ({exc})"
+        return False, f"ledger unavailable: could not import ledger backend ({exc})"
     try:
         backend = SQLiteBackend(path)
         try:

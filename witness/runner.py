@@ -47,6 +47,19 @@ class RunResult:
     timeout_s: int = field(default=0, repr=False)
 
 
+# Cap on captured stdout/stderr per stream. Evidence is tail-only
+# anyway (see RunResult.excerpt), so a runaway harness cannot grow
+# memory without bound; the tail is what a verdict reasons about.
+_MAX_OUTPUT = 2_000_000
+
+
+def _cap(text: str) -> str:
+    """Keep at most the last _MAX_OUTPUT chars of captured output."""
+    if text is None:
+        return ""
+    return text if len(text) <= _MAX_OUTPUT else text[-_MAX_OUTPUT:]
+
+
 def run_command(
     command: List[str],
     cwd: Optional[str | Path] = None,
@@ -55,11 +68,27 @@ def run_command(
     """Run a test-harness command and capture its output.
 
     Raises RunnerMissingError if the executable is not found.
+    Raises ValueError for a non-integer or non-positive timeout,
+    FileNotFoundError for a missing cwd, NotADirectoryError for a
+    cwd that is not a directory.
     A nonzero exit code is NOT an exception: a failing suite is a
     fact to report (its output is still parsed), not a witness error.
+    Captured stdout/stderr are capped at _MAX_OUTPUT chars, tail-only.
     """
     if not command:
         raise ValueError("no command to run")
+    try:
+        timeout = int(timeout)
+    except Exception:
+        raise ValueError(f"timeout must be an integer, got {timeout!r}")
+    if timeout <= 0:
+        raise ValueError(f"timeout must be positive, got {timeout}")
+    if cwd is not None:
+        cwd = Path(cwd)
+        if not cwd.exists():
+            raise FileNotFoundError(f"cwd does not exist: {cwd}")
+        if not cwd.is_dir():
+            raise NotADirectoryError(f"cwd is not a directory: {cwd}")
     exe = command[0]
     if shutil.which(exe) is None:
         raise RunnerMissingError(f"runner not found on PATH: {exe}")
@@ -75,8 +104,8 @@ def run_command(
             command=list(command),
             cwd=str(cwd) if cwd else "",
             exit_code=proc.returncode,
-            stdout=proc.stdout,
-            stderr=proc.stderr,
+            stdout=_cap(proc.stdout),
+            stderr=_cap(proc.stderr),
             timed_out=False,
             timeout_s=timeout,
         )
@@ -85,8 +114,8 @@ def run_command(
             command=list(command),
             cwd=str(cwd) if cwd else "",
             exit_code=None,
-            stdout=exc.stdout.decode() if isinstance(exc.stdout, bytes) else (exc.stdout or ""),
-            stderr=exc.stderr.decode() if isinstance(exc.stderr, bytes) else (exc.stderr or ""),
+            stdout=_cap(exc.stdout.decode() if isinstance(exc.stdout, bytes) else (exc.stdout or "")),
+            stderr=_cap(exc.stderr.decode() if isinstance(exc.stderr, bytes) else (exc.stderr or "")),
             timed_out=True,
             timeout_s=timeout,
         )

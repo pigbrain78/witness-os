@@ -83,7 +83,12 @@ malformed, no re-run command). By default every verdict is appended
 as a `witness_verdict` event to `verdicts.sqlite` (gitignored);
 `--ledger PATH` overrides, `--no-ledger` skips. Ledger append is
 fail-soft: if the ledger is unavailable the verdict is still
-reported and the failure is named.
+reported and the failure is named. The ledger backend is the
+NexusOne `SQLiteBackend` (primary, imported read-only from
+`~/workspace/NexusOne`); only if that import fails does the
+vendored stdlib-only copy in `witness/sqlite_backend.py` engage
+(same events schema and hash recipe, so either backend's chain
+verifies under `ledger_audit`). Default behavior is unchanged.
 
 ## Claim file format (`--claim claim.json`)
 
@@ -231,7 +236,8 @@ Read-only, by design and by enforcement:
   `crosscheck` (digest comparison), `ledger_audit` (independent
   hash-chain recomputation), `drift` (verdict-history degradation),
   `witness` (orchestration + second witness), `ledger` (NexusOne
-  append, fail-soft), `cli` (`witness <artifact>`).
+  append, fail-soft; vendored `sqlite_backend` fallback only),
+  `cli` (`witness <artifact>`).
 - `tests/` — unit tests plus the ten scenarios.
 - `fixtures/` — the founding-regression evidence (buggy-claim
   STATUS.json, real tsx output), an honest STATUS.json, and a
