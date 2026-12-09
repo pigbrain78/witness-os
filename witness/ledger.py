@@ -16,16 +16,26 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
-from typing import Tuple
+from typing import Any, Dict, List, Tuple
 
 from witness.verdict import Verdict
 
 _NEXUSONE_HOME = Path.home() / "workspace" / "NexusOne"
-_DEFAULT_LEDGER = Path(__file__).resolve().parent.parent / "verdicts.sqlite"
+# Standing verdict ledger: user-local, outside any repo, so Angela
+# can read every verdict any time (`witness verdicts`). Overridable
+# per run with --ledger (e.g. the approval-gate ledger path), and
+# skipped with --no-ledger / --no-standing-ledger.
+_STANDING_LEDGER = Path.home() / ".local" / "share" / "witness-os" / "verdicts.sqlite"
+_DEFAULT_LEDGER = _STANDING_LEDGER
 
 
 def default_ledger_path() -> Path:
     return _DEFAULT_LEDGER
+
+
+def standing_ledger_path() -> Path:
+    """The default standing ledger location (user-local)."""
+    return _STANDING_LEDGER
 
 
 def _load_backend_class():
@@ -65,6 +75,7 @@ def append_verdict(
     except Exception as exc:  # pragma: no cover - import failure path
         return False, f"ledger unavailable: could not import ledger backend ({exc})"
     try:
+        path.parent.mkdir(parents=True, exist_ok=True)
         backend = SQLiteBackend(path)
         try:
             payload = {"verdict": verdict.to_dict()}
@@ -76,3 +87,28 @@ def append_verdict(
             backend.close()
     except Exception as exc:
         return False, f"ledger unavailable: {exc}"
+
+
+def read_verdicts(
+    ledger_path: str | Path | None = None,
+) -> Tuple[List[Dict[str, Any]], bool]:
+    """Read the standing ledger: (verdict events, chain valid).
+
+    Each event is the stored event dict with its seq, timestamp,
+    and payload ({"verdict": ..., "provenance": ...}). Raises
+    FileNotFoundError when the ledger file does not exist yet —
+    no verdicts have been sealed — and propagates other errors
+    (a corrupt ledger is a finding, not an empty list).
+    """
+    path = Path(ledger_path) if ledger_path is not None else _DEFAULT_LEDGER
+    if not path.exists():
+        raise FileNotFoundError(f"no verdict ledger yet: {path}")
+    SQLiteBackend = _load_backend_class()
+    backend = SQLiteBackend(path)
+    try:
+        events: List[Dict[str, Any]] = [
+            event.to_dict() for event in backend.replay()
+        ]
+        return events, backend.verify_chain()
+    finally:
+        backend.close()

@@ -67,6 +67,10 @@ class Claim:
         produced each artifact (e.g. "envelope-ts", "envelope-py").
         When both are present and equal, agreement is not independent
         evidence (VerifyAgent finding); named in the blind spots.
+    checkout: set by witness.verify() when the re-run used a
+        checkout: {"mode": "clean-checkout" | "in-place", "path": ...,
+        "head": ...}. Recorded in the ledger provenance, never in
+        the verdict schema itself (the schema keys are exact).
     """
 
     artifact: Path
@@ -85,10 +89,11 @@ class Claim:
     cross_b: Optional[Path] = None
     producer_a: Optional[str] = None
     producer_b: Optional[str] = None
+    checkout: Optional[Dict[str, Any]] = None
 
     def provenance(self) -> Dict[str, Any]:
         """Intake record: what arrived, from where, when. Not a fact."""
-        return {
+        record = {
             "artifact": str(self.artifact),
             "artifact_sha256": self.artifact_sha256,
             "author": self.author,
@@ -96,6 +101,9 @@ class Claim:
             "arrived_at": self.arrived_at,
             "type": self.type,
         }
+        if self.checkout is not None:
+            record["checkout"] = dict(self.checkout)
+        return record
 
 
 # --- STATUS.json extraction -------------------------------------------------

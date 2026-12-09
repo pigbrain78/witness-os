@@ -4,11 +4,14 @@
             [--command "python -m pytest -q"] [--cwd DIR] [--author NAME]
             [--a PATH --b PATH] [--ledger PATH | --no-ledger]
             [--json] [--timeout SECONDS] [--second-witness]
+            [--clean-checkout] [--isolated]
+    witness verdicts [--ledger PATH] [--limit N] [--verdict V] [--json]
 
 Prints a human-readable report and the verdict JSON. Exit code:
 0 = a verdict was produced (approve, deny, or unknown — a deny is a
 finding for a human, not a failure); 2 = the witness itself errored
-(artifact missing, claim malformed, no re-run command).
+(artifact missing, claim malformed, no re-run command, or isolation
+requested but unavailable on this host).
 
 The artifact is hashed at intake, before anything runs.
 """
@@ -24,8 +27,13 @@ from typing import List, Optional
 
 from witness import __version__
 from witness.intake import Claim, hash_file, load_claim_file, load_status_claim
-from witness.ledger import append_verdict, default_ledger_path
-from witness.runner import detect_command
+from witness.ledger import (
+    append_verdict,
+    default_ledger_path,
+    read_verdicts,
+    standing_ledger_path,
+)
+from witness.runner import detect_command, isolation_available
 from witness.verdict import Verdict, render_report
 from witness.witness import second_witness, verify
 
@@ -54,8 +62,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--claimed", help="claimed numbers as a JSON object string")
     p.add_argument("--a", dest="cross_a", help="cross claim: first artifact")
     p.add_argument("--b", dest="cross_b", help="cross claim: second artifact")
-    p.add_argument("--ledger", help="verdict ledger path (default: verdicts.sqlite)")
-    p.add_argument("--no-ledger", action="store_true", help="do not append the verdict to a ledger")
+    p.add_argument("--ledger", help="verdict ledger path (default: the standing ledger ~/.local/share/witness-os/verdicts.sqlite)")
+    p.add_argument("--no-ledger", dest="no_ledger", action="store_true", help="do not append the verdict to a ledger")
+    p.add_argument(
+        "--no-standing-ledger",
+        dest="no_ledger",
+        action="store_true",
+        help="same as --no-ledger: do not append the verdict to the standing ledger",
+    )
     p.add_argument("--json", action="store_true", help="print only the verdict JSON")
     p.add_argument("--timeout", type=int, default=300, help="re-run timeout in seconds")
     p.add_argument(
@@ -63,8 +77,86 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="run verify() twice; disagreement is unknown, not a tie-break",
     )
+    p.add_argument(
+        "--clean-checkout",
+        action="store_true",
+        help="re-run in a clean checkout (git worktree at HEAD, else a temp copy) instead of the provided directory",
+    )
+    p.add_argument(
+        "--isolated",
+        action="store_true",
+        help="re-run under bubblewrap with no network (user/net/pid namespaces); exits 2 when bwrap is unavailable",
+    )
     p.add_argument("--version", action="version", version=f"witness-os {__version__}")
     return p
+
+
+def _verdicts_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="witness verdicts",
+        description=(
+            "Read the standing verdict ledger: every verdict Witness OS "
+            "has sealed, newest first, with the hash-chain check."
+        ),
+    )
+    p.add_argument(
+        "--ledger",
+        help="ledger path (default: the standing ledger ~/.local/share/witness-os/verdicts.sqlite)",
+    )
+    p.add_argument("--limit", type=int, default=20, help="how many verdicts to show (default 20)")
+    p.add_argument(
+        "--verdict",
+        choices=["approve", "deny", "unknown"],
+        help="show only verdicts with this outcome",
+    )
+    p.add_argument("--json", action="store_true", help="print the verdict events as JSON")
+    return p
+
+
+def _main_verdicts(argv: List[str]) -> int:
+    """`witness verdicts`: read the standing ledger Angela can check any time."""
+    args = _verdicts_parser().parse_args(argv)
+    ledger = Path(args.ledger) if args.ledger else standing_ledger_path()
+    try:
+        events, chain_ok = read_verdicts(ledger)
+    except FileNotFoundError:
+        print(f"no verdicts recorded yet — no ledger at {ledger}")
+        return 0
+    except Exception as exc:
+        print(f"witness verdicts: error: cannot read ledger {ledger}: {exc}", file=sys.stderr)
+        return 2
+    verdicts = [e for e in events if e["type"] == "witness_verdict"]
+    if args.verdict:
+        verdicts = [e for e in verdicts if e["payload"].get("verdict", {}).get("verdict") == args.verdict]
+    verdicts.reverse()  # newest first
+    shown = verdicts[: args.limit] if args.limit and args.limit > 0 else verdicts
+    if args.json:
+        print(json.dumps(shown, indent=2, sort_keys=True))
+        return 0
+    print(f"standing verdict ledger: {ledger}")
+    print(f"hash chain valid: {chain_ok} ({len(events)} events)")
+    if not chain_ok:
+        print("WARNING: the ledger hash chain does not verify — later tampering is possible.")
+    if not shown:
+        print("no verdicts match.")
+        return 0
+    for event in shown:
+        payload = event["payload"]
+        v = payload.get("verdict", {})
+        prov = payload.get("provenance", {})
+        checkout = prov.get("checkout", {})
+        mode = checkout.get("mode", "in-place")
+        head = f" head={str(checkout['head'])[:12]}…" if checkout.get("head") else ""
+        mismatches = v.get("mismatches") or []
+        print(
+            f"#{event['seq']} {event['timestamp']} "
+            f"{str(v.get('verdict', '?')).upper():7} "
+            f"artifact={str(v.get('claim', {}).get('artifact', ''))[:12]}… "
+            f"mode={mode}{head} mismatches={len(mismatches)}"
+        )
+        for m in mismatches:
+            print(f"    - {m}")
+    return 0
 
 
 def _build_claim(args: argparse.Namespace) -> Claim:
@@ -122,7 +214,20 @@ def _build_claim(args: argparse.Namespace) -> Claim:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    if argv is None:
+        argv = sys.argv[1:]
+    if argv and argv[0] == "verdicts":
+        return _main_verdicts(argv[1:])
     args = build_parser().parse_args(argv)
+    if args.isolated and not isolation_available():
+        print(
+            "witness: error: --isolated requested but network isolation "
+            "is unavailable on this host: bubblewrap (bwrap) was not "
+            "found on PATH. The re-run was not started — a flag that "
+            "claims isolation it cannot enforce is worse than no flag.",
+            file=sys.stderr,
+        )
+        return 2
     try:
         claim = _build_claim(args)
     except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
@@ -141,9 +246,19 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     try:
         verdict: Verdict = (
-            second_witness(claim, timeout=args.timeout)
+            second_witness(
+                claim,
+                timeout=args.timeout,
+                clean_checkout=args.clean_checkout,
+                isolated=args.isolated,
+            )
             if args.second_witness
-            else verify(claim, timeout=args.timeout)
+            else verify(
+                claim,
+                timeout=args.timeout,
+                clean_checkout=args.clean_checkout,
+                isolated=args.isolated,
+            )
         )
     except ValueError as exc:
         # e.g. validate_command refusing an inline-code re-run

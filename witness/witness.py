@@ -12,8 +12,10 @@ observed output only; compare field by field; decide.
 
 from __future__ import annotations
 
+import dataclasses
 from typing import Callable, List, Optional
 
+from witness.checkout import CheckoutError, in_place, prepare_checkout
 from witness.crosscheck import verify_cross_check
 from witness.derive import (
     UnparseableOutput,
@@ -82,7 +84,19 @@ def _hash_mismatch(claim: Claim) -> Optional[str]:
     return None
 
 
-def verify_status(claim: Claim, runner: Runner = run_command, timeout: int = 300) -> Verdict:
+def _run_kwargs(isolated: bool) -> dict:
+    """Pass isolated=True to the runner only when asked.
+
+    Fake runners in tests take (command, cwd, timeout); passing an
+    unexpected keyword would break them, so the flag is only sent
+    when it is True. run_command accepts it.
+    """
+    return {"isolated": True} if isolated else {}
+
+
+def verify_status(
+    claim: Claim, runner: Runner = run_command, timeout: int = 300, isolated: bool = False
+) -> Verdict:
     """Verify a STATUS.json claim: re-run the suite, re-derive.
 
     Observed values come only from the runner output:
@@ -103,7 +117,7 @@ def verify_status(claim: Claim, runner: Runner = run_command, timeout: int = 300
         )
     validate_command(claim.command)
     try:
-        result = runner(claim.command, cwd=claim.cwd, timeout=timeout)
+        result = runner(claim.command, cwd=claim.cwd, timeout=timeout, **_run_kwargs(isolated))
     except RunnerMissingError as exc:
         return build_verdict(
             artifact_sha256=claim.artifact_sha256,
@@ -175,7 +189,9 @@ def verify_status(claim: Claim, runner: Runner = run_command, timeout: int = 300
     )
 
 
-def verify_test(claim: Claim, runner: Runner = run_command, timeout: int = 300) -> Verdict:
+def verify_test(
+    claim: Claim, runner: Runner = run_command, timeout: int = 300, isolated: bool = False
+) -> Verdict:
     """Verify a generic test-count claim: re-run, parse, compare.
 
     Claimed fields are the test summary itself, e.g.
@@ -191,7 +207,7 @@ def verify_test(claim: Claim, runner: Runner = run_command, timeout: int = 300) 
         )
     validate_command(claim.command)
     try:
-        result = runner(claim.command, cwd=claim.cwd, timeout=timeout)
+        result = runner(claim.command, cwd=claim.cwd, timeout=timeout, **_run_kwargs(isolated))
     except RunnerMissingError as exc:
         return build_verdict(
             artifact_sha256=claim.artifact_sha256,
@@ -326,12 +342,12 @@ def verify_cross(claim: Claim) -> Verdict:
     )
 
 
-def verify(claim: Claim, runner: Runner = run_command, timeout: int = 300) -> Verdict:
-    """Dispatch on claim type."""
+def _dispatch(claim: Claim, runner: Runner, timeout: int, isolated: bool) -> Verdict:
+    """Dispatch on claim type (no checkout handling — see verify())."""
     if claim.type == "status":
-        return verify_status(claim, runner=runner, timeout=timeout)
+        return verify_status(claim, runner=runner, timeout=timeout, isolated=isolated)
     if claim.type == "test":
-        return verify_test(claim, runner=runner, timeout=timeout)
+        return verify_test(claim, runner=runner, timeout=timeout, isolated=isolated)
     if claim.type == "ledger":
         return verify_ledger(claim)
     if claim.type == "cross":
@@ -339,15 +355,77 @@ def verify(claim: Claim, runner: Runner = run_command, timeout: int = 300) -> Ve
     raise ValueError(f"unknown claim type: {claim.type!r}")
 
 
-def second_witness(claim: Claim, runner: Runner = run_command, timeout: int = 300) -> Verdict:
+def verify(
+    claim: Claim,
+    runner: Runner = run_command,
+    timeout: int = 300,
+    clean_checkout: bool = False,
+    isolated: bool = False,
+) -> Verdict:
+    """Dispatch on claim type, in the requested checkout mode.
+
+    Re-run claims (status/test) record which mode ran in the
+    verdict's observed numbers — ``run_mode`` always, plus
+    ``checkout_head`` when a git worktree was used — and the full
+    checkout record (mode, path as used, head, source) on
+    claim.checkout, which the CLI seals in the ledger provenance
+    and shows in the report. The verdict schema keys stay exact
+    (test_schema_keys_exact); the temp worktree/copy path is gone
+    by the time the verdict is read, so the HEAD hash is the
+    durable part of the record, and the path lives in the ledger.
+
+    Ledger/cross claims need no re-run, so clean-checkout is a
+    no-op for them and no mode is recorded.
+    """
+    if claim.type not in ("status", "test"):
+        return _dispatch(claim, runner, timeout, isolated)
+    run_dir = claim.cwd or claim.artifact.parent
+    if clean_checkout:
+        try:
+            checkout = prepare_checkout(run_dir, claim.artifact)
+        except CheckoutError as exc:
+            return build_verdict(
+                artifact_sha256=claim.artifact_sha256,
+                claimed=claim.claimed,
+                observed={},
+                evidence=[],
+                run_failed=True,
+                run_reason=f"clean checkout failed: {exc}",
+            )
+        run_claim = dataclasses.replace(claim, cwd=checkout.path)
+    else:
+        checkout = in_place(run_dir)
+        run_claim = claim
+    # Record the mode on the caller's claim: the CLI seals it in
+    # the ledger provenance. (With --second-witness this is the
+    # second run's record; mode and head are identical across the
+    # two runs, only the temp path differs.)
+    claim.checkout = checkout.record()
+    try:
+        verdict = _dispatch(run_claim, runner, timeout, isolated)
+    finally:
+        checkout.cleanup()
+    verdict.observed["run_mode"] = checkout.mode
+    if checkout.head:
+        verdict.observed["checkout_head"] = checkout.head
+    return verdict
+
+
+def second_witness(
+    claim: Claim,
+    runner: Runner = run_command,
+    timeout: int = 300,
+    clean_checkout: bool = False,
+    isolated: bool = False,
+) -> Verdict:
     """Run verify() twice; disagreement is unknown, not a tie-break.
 
     The two runs must agree on verdict, mismatches, and observed
     values (checked_at will differ and is ignored). Non-determinism
     is itself a finding.
     """
-    first = verify(claim, runner=runner, timeout=timeout)
-    second = verify(claim, runner=runner, timeout=timeout)
+    first = verify(claim, runner=runner, timeout=timeout, clean_checkout=clean_checkout, isolated=isolated)
+    second = verify(claim, runner=runner, timeout=timeout, clean_checkout=clean_checkout, isolated=isolated)
     if (
         first.verdict == second.verdict
         and first.mismatches == second.mismatches

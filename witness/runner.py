@@ -60,10 +60,53 @@ def _cap(text: str) -> str:
     return text if len(text) <= _MAX_OUTPUT else text[-_MAX_OUTPUT:]
 
 
+def isolation_available() -> bool:
+    """True when bubblewrap (bwrap) is on PATH for --isolated runs."""
+    return shutil.which("bwrap") is not None
+
+
+# Bubblewrap sandbox for --isolated re-runs. Unshares the user, net
+# and pid namespaces, bind-mounts the system read-only, the run
+# directory read-write, and nothing else; HOME points at a tmpfs
+# so the harness cannot write into the user's real home. There is
+# deliberately no --proc: mounting /proc is refused on this host
+# (Operation not permitted), so the sandbox runs without /proc.
+# The sandbox does NOT hide the contents of $HOME (read-only) from
+# the harness — it removes network access, it is not a secrecy
+# boundary. See README.md.
+def _bwrap_prefix(cwd: Optional[Path]) -> List[str]:
+    home = Path.home()
+    prefix = [
+        "bwrap",
+        "--unshare-user",
+        "--unshare-net",
+        "--unshare-pid",
+        "--die-with-parent",
+        "--ro-bind", "/usr", "/usr",
+        "--symlink", "usr/bin", "/bin",
+        "--symlink", "usr/lib", "/lib",
+        "--symlink", "usr/lib64", "/lib64",
+        "--ro-bind", "/etc", "/etc",
+        "--dev", "/dev",
+        "--tmpfs", "/tmp",
+        "--setenv", "HOME", "/tmp",
+    ]
+    if Path("/opt").exists():
+        prefix += ["--ro-bind", "/opt", "/opt"]
+    # $HOME read-only, so a venv python or tool under the home dir
+    # still resolves; the run directory is bound read-write over
+    # it afterwards (later binds win for that subtree).
+    prefix += ["--ro-bind", str(home), str(home)]
+    if cwd is not None:
+        prefix += ["--bind", str(cwd), str(cwd)]
+    return prefix + ["--"]
+
+
 def run_command(
     command: List[str],
     cwd: Optional[str | Path] = None,
     timeout: int = 300,
+    isolated: bool = False,
 ) -> RunResult:
     """Run a test-harness command and capture its output.
 
@@ -74,6 +117,13 @@ def run_command(
     A nonzero exit code is NOT an exception: a failing suite is a
     fact to report (its output is still parsed), not a witness error.
     Captured stdout/stderr are capped at _MAX_OUTPUT chars, tail-only.
+
+    isolated=True runs the command under bubblewrap with no network
+    (user/net/pid namespaces, system read-only, run dir read-write).
+    Raises RunnerMissingError when bwrap is not on PATH — the CLI
+    pre-checks this and exits 2 with the honest message; this is
+    the backstop for direct callers. A flag that claimed isolation
+    it does not enforce would be worse than no flag at all.
     """
     if not command:
         raise ValueError("no command to run")
@@ -92,6 +142,18 @@ def run_command(
     exe = command[0]
     if shutil.which(exe) is None:
         raise RunnerMissingError(f"runner not found on PATH: {exe}")
+    if isolated:
+        if not isolation_available():
+            raise RunnerMissingError(
+                "network isolation requested (--isolated) but bubblewrap "
+                "(bwrap) is not available on this host — isolation is "
+                "unavailable, not silently skipped"
+            )
+        # Bind the working directory even when the caller left cwd
+        # unset: the sandbox inherits the process cwd, so it must
+        # exist inside the sandbox.
+        bind_cwd = Path(cwd) if cwd is not None else Path.cwd()
+        command = _bwrap_prefix(bind_cwd) + list(command)
     try:
         proc = subprocess.run(
             command,

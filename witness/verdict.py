@@ -173,6 +173,14 @@ def render_report(verdict: Verdict, *, artifact_path: str = "", provenance: Opti
                 f"claim arrived: {provenance.get('arrived_at', '')} "
                 f"from {provenance.get('source', '')}"
             )
+        checkout = provenance.get("checkout")
+        if checkout:
+            mode_line = f"run mode: {checkout.get('mode')}"
+            if checkout.get("head"):
+                mode_line += f" (head {str(checkout['head'])[:12]}…)"
+            if checkout.get("path"):
+                mode_line += f", path {checkout['path']}"
+            lines.append(mode_line)
     lines.append(f"checked at: {verdict.checked_at}")
     if verdict.observed:
         obs = ", ".join(f"{k}={v}" for k, v in verdict.observed.items())
