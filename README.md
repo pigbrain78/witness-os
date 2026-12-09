@@ -32,6 +32,17 @@ deploys. Design: [DESIGN.md](DESIGN.md).
 - Witness OS is a **single point of trust** by design. Mitigations
   (DESIGN.md §6): deterministic re-runs, drift detection over its
   own verdict history (`witness.drift`), and `--second-witness`.
+- Re-runs time out after **300s by default**; pass `--timeout
+  SECONDS` for long suites (e.g. `--timeout 2100` for a ~34 min
+  run). A timed-out re-run is **unknown**, and the reason names the
+  timeout. The MambaBench full-bench claim returned UNKNOWN under
+  v1 because the 300s cap was never plumbed through — it is now
+  verifiable with `--timeout 2100`, but it was **not** re-run here
+  (a ~34 min re-run).
+- A claim file's re-run command must be a project's own test
+  harness, **never inline code**: `python -c`, `node -e`,
+  `bash -c`, `sh -c` and any other `-c`/`-e` argument are refused
+  before anything runs (CLI exit 2). See the Access model below.
 - No single "trust score" exists anywhere in this package, on
   purpose. A score would launder uncertainty into false precision.
 
@@ -55,6 +66,11 @@ python -m witness sealed.bin --type cross --a sealed-by-ts.bin --b verified-by-p
 
 # Second witness: run verify() twice; disagreement is unknown
 python -m witness STATUS.json --command "bash verify.sh" --second-witness
+
+# Long suite: raise the re-run timeout (default 300s)
+python -m witness claim.json --type test \
+    --claimed '{"tests": 2, "passed": 2, "failed": 0, "skipped": 0, "errors": 0}' \
+    --command "python bench.py" --cwd path/to/project --timeout 2100
 
 # JSON only / no ledger append
 python -m witness STATUS.json --command "bash verify.sh" --json --no-ledger
@@ -84,6 +100,26 @@ reported and the failure is named.
   "run_record": {"artifact_sha256": "<hash recorded by the producing run>"}
 }
 ```
+
+For a cross claim, name which implementation produced each
+artifact:
+
+```json
+{
+  "type": "cross",
+  "claimed": {"digests_match": true},
+  "cross_a": "sealed-by-ts.bin",
+  "cross_b": "verified-by-py.bin",
+  "producer_a": "envelope-ts",
+  "producer_b": "envelope-py"
+}
+```
+
+When both producers are present and equal, the verdict names a
+blind spot — both artifacts came from the same implementation, so
+their agreement is **not independent evidence** (same-base-model
+self-critique is structurally biased). When they differ, the blind
+spot notes the producers differ instead.
 
 For a status claim with no explicit `claimed`, the numbers are
 extracted from the STATUS.json artifact itself. `run_record` binds
@@ -133,6 +169,10 @@ Decision rules:
 - If no summary lines parse at all, Witness OS **refuses to write
   any summary** — fail-closed, per the governance-parser fix
   precedent. Both `# tests N` and `ℹ tests N` lines parse.
+- Evidence is **verbatim observed output**: the output portion of
+  every evidence line (after the `cmd: ...` header) is a substring
+  of what the runner actually printed — pinned by test in
+  `tests/test_upgrades.py` (W4).
 
 ## Access model
 
@@ -141,6 +181,19 @@ Read-only, by design and by enforcement:
 - Read access to repos and ledger files; test runners (pytest,
   node:test, tsx, verify.sh) run only inside the project's own test
   harness, and never before the artifact has been hashed.
+- **No inline code, ever.** A claim file's re-run command must be a
+  project's own test harness, never `python -c`, `node -e`,
+  `bash -c`, or any command containing a `-c`/`-e` argument.
+  `witness.witness.validate_command` refuses such a command before
+  anything runs (ValueError → CLI exit 2). The refusal applies
+  only to claim-supplied re-run commands: `runner.run_command`
+  itself still runs whatever it is given, and its own tests use
+  `-c` directly. Rationale: an agent's own verification steps can
+  become the attack path if the verifier executes code supplied in
+  the claim itself (Conartist preprint, arXiv, 23 Nov 2026). The
+  check is deliberately broad — it also rejects e.g. `pytest -c`
+  (a config-file flag) — because a verifier that guesses which
+  `-c` is "safe" is guessing wrong somewhere.
 - No code writes, no deploys, no approvals, no network writes, no
   credential access. Its output is a verdict plus evidence.
 - Every verdict is sealed as a NexusOne ledger event
