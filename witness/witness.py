@@ -28,6 +28,33 @@ from witness.verdict import Verdict, build_verdict, compare
 
 Runner = Callable[..., RunResult]
 
+# Flags that turn a command into inline code: python -c, node -e,
+# bash -c, sh -c, ... A claim file's re-run command must be a
+# project's own test harness, never inline code (Conartist
+# hardening, 2026-12-09: an agent's own verification steps can
+# become the attack path if the verifier executes code supplied in
+# the claim itself). The check is deliberately broad — it also
+# rejects e.g. pytest -c (a config-file flag) — because a verifier
+# that guesses which -c is "safe" is guessing wrong somewhere.
+_INLINE_CODE_FLAGS = ("-c", "-e")
+
+
+def validate_command(command: List[str]) -> None:
+    """Refuse inline-code re-run commands.
+
+    Raises ValueError naming the refusal when the command contains
+    a -c or -e argument. Called from verify_status()/verify_test()
+    on claim-supplied commands only, BEFORE anything runs — never
+    from runner.run_command, whose own tests use -c directly.
+    """
+    for arg in command:
+        if arg in _INLINE_CODE_FLAGS:
+            raise ValueError(
+                f"refusing to re-run inline code: command contains {arg!r} — "
+                "a re-run command must be a project's own test harness "
+                "(e.g. python -m pytest -q, bash verify.sh), never inline code"
+            )
+
 
 def _hash_mismatch(claim: Claim) -> Optional[str]:
     """Scenario 9: the file must match the run that produced it.
@@ -55,7 +82,7 @@ def _hash_mismatch(claim: Claim) -> Optional[str]:
     return None
 
 
-def verify_status(claim: Claim, runner: Runner = run_command) -> Verdict:
+def verify_status(claim: Claim, runner: Runner = run_command, timeout: int = 300) -> Verdict:
     """Verify a STATUS.json claim: re-run the suite, re-derive.
 
     Observed values come only from the runner output:
@@ -74,8 +101,9 @@ def verify_status(claim: Claim, runner: Runner = run_command) -> Verdict:
             run_failed=True,
             run_reason="no re-run command given and none could be detected",
         )
+    validate_command(claim.command)
     try:
-        result = runner(claim.command, cwd=claim.cwd)
+        result = runner(claim.command, cwd=claim.cwd, timeout=timeout)
     except RunnerMissingError as exc:
         return build_verdict(
             artifact_sha256=claim.artifact_sha256,
@@ -93,7 +121,7 @@ def verify_status(claim: Claim, runner: Runner = run_command) -> Verdict:
             observed={},
             evidence=evidence,
             run_failed=True,
-            run_reason="re-run timed out",
+            run_reason=f"re-run timed out after {timeout}s",
         )
     try:
         summary = parse_test_summary(result.output)
@@ -147,7 +175,7 @@ def verify_status(claim: Claim, runner: Runner = run_command) -> Verdict:
     )
 
 
-def verify_test(claim: Claim, runner: Runner = run_command) -> Verdict:
+def verify_test(claim: Claim, runner: Runner = run_command, timeout: int = 300) -> Verdict:
     """Verify a generic test-count claim: re-run, parse, compare.
 
     Claimed fields are the test summary itself, e.g.
@@ -161,8 +189,9 @@ def verify_test(claim: Claim, runner: Runner = run_command) -> Verdict:
             run_failed=True,
             run_reason="no re-run command given",
         )
+    validate_command(claim.command)
     try:
-        result = runner(claim.command, cwd=claim.cwd)
+        result = runner(claim.command, cwd=claim.cwd, timeout=timeout)
     except RunnerMissingError as exc:
         return build_verdict(
             artifact_sha256=claim.artifact_sha256,
@@ -180,7 +209,7 @@ def verify_test(claim: Claim, runner: Runner = run_command) -> Verdict:
             observed={},
             evidence=evidence,
             run_failed=True,
-            run_reason="re-run timed out",
+            run_reason=f"re-run timed out after {timeout}s",
         )
     try:
         summary = parse_test_summary(result.output)
@@ -266,26 +295,43 @@ def verify_cross(claim: Claim) -> Verdict:
         f"digest {claim.cross_b}: {observed['digest_b']}",
     ]
     mismatches, unobserved = compare(claim.claimed, observed)
+    blind: List[str] = [
+        "identical digests prove the two artifacts agree byte for "
+        "byte; they do not prove either one is correct",
+    ]
+    if claim.producer_a is not None and claim.producer_b is not None:
+        # VerifyAgent finding (arXiv 2611.27839): same-base-model
+        # self-critique is structurally biased — agreement between
+        # two artifacts that share one producer is not independent
+        # evidence. Different producers is the opposite note.
+        if claim.producer_a == claim.producer_b:
+            blind.append(
+                f"both artifacts were produced by the same implementation "
+                f"({claim.producer_a}) — agreement is not independent evidence"
+            )
+        else:
+            blind.append(
+                f"the two artifacts were produced by different implementations "
+                f"({claim.producer_a} vs {claim.producer_b}) — agreement is "
+                f"independent evidence"
+            )
     return build_verdict(
         artifact_sha256=claim.artifact_sha256,
         claimed=claim.claimed,
         observed=observed,
         evidence=evidence,
         mismatches=mismatches,
-        blind_spots=[
-            "identical digests prove the two artifacts agree byte for "
-            "byte; they do not prove either one is correct",
-        ],
+        blind_spots=blind,
         unobserved=unobserved,
     )
 
 
-def verify(claim: Claim, runner: Runner = run_command) -> Verdict:
+def verify(claim: Claim, runner: Runner = run_command, timeout: int = 300) -> Verdict:
     """Dispatch on claim type."""
     if claim.type == "status":
-        return verify_status(claim, runner=runner)
+        return verify_status(claim, runner=runner, timeout=timeout)
     if claim.type == "test":
-        return verify_test(claim, runner=runner)
+        return verify_test(claim, runner=runner, timeout=timeout)
     if claim.type == "ledger":
         return verify_ledger(claim)
     if claim.type == "cross":
@@ -293,15 +339,15 @@ def verify(claim: Claim, runner: Runner = run_command) -> Verdict:
     raise ValueError(f"unknown claim type: {claim.type!r}")
 
 
-def second_witness(claim: Claim, runner: Runner = run_command) -> Verdict:
+def second_witness(claim: Claim, runner: Runner = run_command, timeout: int = 300) -> Verdict:
     """Run verify() twice; disagreement is unknown, not a tie-break.
 
     The two runs must agree on verdict, mismatches, and observed
     values (checked_at will differ and is ignored). Non-determinism
     is itself a finding.
     """
-    first = verify(claim, runner=runner)
-    second = verify(claim, runner=runner)
+    first = verify(claim, runner=runner, timeout=timeout)
+    second = verify(claim, runner=runner, timeout=timeout)
     if (
         first.verdict == second.verdict
         and first.mismatches == second.mismatches

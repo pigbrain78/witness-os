@@ -63,6 +63,10 @@ class Claim:
         result; taken from the claim file and named as a blind spot.
     cross_a / cross_b: cross claims only — the two artifacts whose
         digests must agree.
+    producer_a / producer_b: cross claims only — which implementation
+        produced each artifact (e.g. "envelope-ts", "envelope-py").
+        When both are present and equal, agreement is not independent
+        evidence (VerifyAgent finding); named in the blind spots.
     """
 
     artifact: Path
@@ -79,6 +83,8 @@ class Claim:
     vectors_total: Optional[int] = None
     cross_a: Optional[Path] = None
     cross_b: Optional[Path] = None
+    producer_a: Optional[str] = None
+    producer_b: Optional[str] = None
 
     def provenance(self) -> Dict[str, Any]:
         """Intake record: what arrived, from where, when. Not a fact."""
@@ -177,7 +183,8 @@ def load_claim_file(
       "claimed": {...}, "command": [...], "cwd": "...",
       "vectors_total": 12,
       "run_record": {"artifact_sha256": "..."},
-      "cross_a": "...", "cross_b": "..."
+      "cross_a": "...", "cross_b": "...",
+      "producer_a": "...", "producer_b": "..."
     }
     The artifact is hashed at intake, before anything runs.
     """
@@ -214,4 +221,6 @@ def load_claim_file(
         vectors_total=raw.get("vectors_total"),
         cross_a=Path(raw["cross_a"]) if raw.get("cross_a") else None,
         cross_b=Path(raw["cross_b"]) if raw.get("cross_b") else None,
+        producer_a=raw.get("producer_a"),
+        producer_b=raw.get("producer_b"),
     )

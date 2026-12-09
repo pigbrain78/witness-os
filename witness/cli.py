@@ -139,9 +139,17 @@ def main(argv: Optional[List[str]] = None) -> int:
         print("witness: error: cross claims need --a and --b", file=sys.stderr)
         return 2
 
-    verdict: Verdict = (
-        second_witness(claim) if args.second_witness else verify(claim)
-    )
+    try:
+        verdict: Verdict = (
+            second_witness(claim, timeout=args.timeout)
+            if args.second_witness
+            else verify(claim, timeout=args.timeout)
+        )
+    except ValueError as exc:
+        # e.g. validate_command refusing an inline-code re-run
+        # command: the witness itself errored, exit 2.
+        print(f"witness: error: {exc}", file=sys.stderr)
+        return 2
 
     ledger_note = ""
     if not args.no_ledger:
