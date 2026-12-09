@@ -18,9 +18,32 @@ deploys. Design: [DESIGN.md](DESIGN.md).
 - Chain verification detects **later tampering** with a stored event;
   it does not prove the original event was truthful.
 - The re-runner executes a project's own test harness in the
-  directory you point it at. v1 does **not** use a clean checkout —
-  it runs in the provided directory, after hashing the artifact.
-  A clean-checkout mode is future work.
+  directory you point it at, after hashing the artifact. That is
+  the default (**in-place**). `--clean-checkout` re-runs in a
+  fresh checkout instead: a `git worktree` at the repo's HEAD when
+  the run directory is inside a git repo, else a temp copy of the
+  directory. The verdict records which mode ran
+  (`observed.run_mode`, plus `observed.checkout_head` for a
+  worktree); the full record (mode, head, path as used) is sealed
+  in the ledger provenance and shown in the report. The temp
+  checkout is removed after the run, so the HEAD hash is the
+  durable part of the record — the path alone proves nothing once
+  the temp dir is gone.
+- Network-isolated re-runs (`--isolated`) run the harness under
+  bubblewrap (`bwrap`, present on this Linux host): user/net/pid
+  namespaces, system read-only, run directory read-write, no
+  network, HOME on a tmpfs. `/proc` is not mounted — this host
+  refuses the mount — so the sandbox runs without it. The sandbox
+  removes network access; it does **not** hide the read-only
+  contents of `$HOME` from the harness, so it is not a secrecy
+  boundary. When `bwrap` is not available the flag exits 2 and
+  runs nothing, rather than claiming isolation it cannot enforce.
+- Every verdict is sealed in a **standing ledger** at
+  `~/.local/share/witness-os/verdicts.sqlite` (NexusOne
+  hash-chained SQLite), readable any time with
+  `witness verdicts` or one `sqlite3` line (see below).
+  `--ledger PATH` overrides it (e.g. the approval-gate ledger);
+  `--no-standing-ledger` / `--no-ledger` skips the append.
 - `vectors_total` (status claims) is a **suite parameter** — the
   number of production vectors the suite defines — taken from the
   claim, not counted from the vectors file. That is named as a
@@ -72,6 +95,21 @@ python -m witness claim.json --type test \
     --claimed '{"tests": 2, "passed": 2, "failed": 0, "skipped": 0, "errors": 0}' \
     --command "python bench.py" --cwd path/to/project --timeout 2100
 
+# Clean checkout: re-run in a git worktree at HEAD (or a temp copy)
+python -m witness claim.json --type test \
+    --claimed '{"tests": 4, "passed": 4, "failed": 0, "skipped": 0, "errors": 0}' \
+    --command "python -m pytest -q" --cwd path/to/project --clean-checkout
+
+# Network-isolated re-run (bubblewrap; exits 2 when bwrap is missing)
+python -m witness claim.json --type test \
+    --claimed '{"tests": 4, "passed": 4, "failed": 0, "skipped": 0, "errors": 0}' \
+    --command "python -m pytest -q" --cwd path/to/project --isolated
+
+# Read the standing verdict ledger any time
+python -m witness verdicts
+python -m witness verdicts --verdict deny --limit 10
+python -m witness verdicts --json
+
 # JSON only / no ledger append
 python -m witness STATUS.json --command "bash verify.sh" --json --no-ledger
 ```
@@ -79,16 +117,34 @@ python -m witness STATUS.json --command "bash verify.sh" --json --no-ledger
 Exit code: **0** = a verdict was produced (approve, deny, or
 unknown — a deny is a finding for a human, not a failure).
 **2** = the witness itself errored (artifact missing, claim
-malformed, no re-run command). By default every verdict is appended
-as a `witness_verdict` event to `verdicts.sqlite` (gitignored);
-`--ledger PATH` overrides, `--no-ledger` skips. Ledger append is
-fail-soft: if the ledger is unavailable the verdict is still
-reported and the failure is named. The ledger backend is the
-NexusOne `SQLiteBackend` (primary, imported read-only from
-`~/workspace/NexusOne`); only if that import fails does the
+malformed, no re-run command, isolation requested but unavailable).
+By default every verdict is appended as a `witness_verdict` event
+to the standing ledger `~/.local/share/witness-os/verdicts.sqlite`;
+`--ledger PATH` overrides, `--no-ledger` / `--no-standing-ledger`
+skips. Ledger append is fail-soft: if the ledger is unavailable
+the verdict is still reported and the failure is named. The ledger
+backend is the NexusOne `SQLiteBackend` (primary, imported read-only
+from `~/workspace/NexusOne`); only if that import fails does the
 vendored stdlib-only copy in `witness/sqlite_backend.py` engage
 (same events schema and hash recipe, so either backend's chain
 verifies under `ledger_audit`). Default behavior is unchanged.
+
+## Reading the standing ledger
+
+```bash
+# The usable one: newest first, with the hash-chain check
+python -m witness verdicts
+python -m witness verdicts --verdict deny --limit 10
+python -m witness verdicts --ledger path/to/other.sqlite
+
+# Or one sqlite3 line (the payload is JSON; the verdict lives at $.verdict.verdict)
+sqlite3 ~/.local/share/witness-os/verdicts.sqlite \
+  "SELECT seq, timestamp, json_extract(payload,'$.verdict.verdict') FROM events ORDER BY seq DESC LIMIT 20;"
+```
+
+Each ledger event carries the verdict plus its provenance
+(artifact hash, claimed author, arrival time, and the checkout
+record: mode, HEAD, path as used).
 
 ## Claim file format (`--claim claim.json`)
 
@@ -231,13 +287,16 @@ Read-only, by design and by enforcement:
 ## Layout
 
 - `witness/` — the package: `intake` (hash + provenance),
-  `runner` (test-harness execution), `derive` (observed-output
-  parsing, fail-closed), `verdict` (schema + decision rules),
+  `runner` (test-harness execution, incl. `--isolated`
+  bubblewrap runs), `checkout` (clean-checkout worktree / temp
+  copy), `derive` (observed-output parsing, fail-closed),
+  `verdict` (schema + decision rules),
   `crosscheck` (digest comparison), `ledger_audit` (independent
   hash-chain recomputation), `drift` (verdict-history degradation),
   `witness` (orchestration + second witness), `ledger` (NexusOne
-  append, fail-soft; vendored `sqlite_backend` fallback only),
-  `cli` (`witness <artifact>`).
+  append, fail-soft; vendored `sqlite_backend` fallback only;
+  standing ledger default + `read_verdicts`),
+  `cli` (`witness <artifact>`, `witness verdicts`).
 - `tests/` — unit tests plus the ten scenarios.
 - `fixtures/` — the founding-regression evidence (buggy-claim
   STATUS.json, real tsx output), an honest STATUS.json, and a
@@ -258,9 +317,9 @@ Read-only, by design and by enforcement:
   46-test suite: running another project's suite would write
   caches into that project. The scenario's shape — a true claim
   re-run for real — is unchanged.
-- **v1 runs in the provided directory**, not a clean checkout
-  (DESIGN.md §5 step 2 says "clean checkout"). Documented as a
-  limit above; clean-checkout mode is future work.
+- **Clean-checkout mode is implemented** (`--clean-checkout`,
+  `witness/checkout.py`); the default is still in-place, and the
+  verdict records which mode ran.
 - **Deny beats unknown** when both a mismatch and an unobserved
   field exist (precedence pinned by test). The design lists both
   rules without ordering them; this build orders them and says so.
