@@ -1,0 +1,55 @@
+"""Seal a verdict: append it as a NexusOne ledger event.
+
+Every verdict Witness OS issues is a ledger event (design section 5,
+step 5). NexusOne is imported read-only via sys.path — this package
+never modifies it. The append is FAIL-SOFT: if the ledger is
+unavailable, the verdict is still reported and the failure is
+named; a ledger problem must never suppress a verdict.
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+from typing import Tuple
+
+from witness.verdict import Verdict
+
+_NEXUSONE_HOME = Path.home() / "workspace" / "NexusOne"
+_DEFAULT_LEDGER = Path(__file__).resolve().parent.parent / "verdicts.sqlite"
+
+
+def default_ledger_path() -> Path:
+    return _DEFAULT_LEDGER
+
+
+def append_verdict(
+    verdict: Verdict,
+    ledger_path: str | Path | None = None,
+    *,
+    provenance: dict | None = None,
+) -> Tuple[bool, str]:
+    """Append a verdict event to a NexusOne SQLite ledger.
+
+    Returns (ok, detail): ok=True with the event id, or ok=False
+    with the reason. Never raises for ledger problems.
+    """
+    path = Path(ledger_path) if ledger_path is not None else _DEFAULT_LEDGER
+    try:
+        if str(_NEXUSONE_HOME) not in sys.path:
+            sys.path.insert(0, str(_NEXUSONE_HOME))
+        from nexus_one.memory import SQLiteBackend
+    except Exception as exc:  # pragma: no cover - import failure path
+        return False, f"ledger unavailable: could not import NexusOne ({exc})"
+    try:
+        backend = SQLiteBackend(path)
+        try:
+            payload = {"verdict": verdict.to_dict()}
+            if provenance:
+                payload["provenance"] = provenance
+            event = backend.append_event("witness_verdict", payload)
+            return True, f"appended event seq {event.seq} to {path}"
+        finally:
+            backend.close()
+    except Exception as exc:
+        return False, f"ledger unavailable: {exc}"
