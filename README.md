@@ -58,10 +58,10 @@ deploys. Design: [DESIGN.md](DESIGN.md).
 - Re-runs time out after **300s by default**; pass `--timeout
   SECONDS` for long suites (e.g. `--timeout 2100` for a ~34 min
   run). A timed-out re-run is **unknown**, and the reason names the
-  timeout. The MambaBench full-bench claim returned UNKNOWN under
-  v1 because the 300s cap was never plumbed through — it is now
-  verifiable with `--timeout 2100`, but it was **not** re-run here
-  (a ~34 min re-run).
+  timeout. The MambaBench 32K claim returned UNKNOWN under v1
+  because the 300s cap was never plumbed through — it is now
+  verifiable with `--timeout 2100`, and it **was** re-run that way
+  on 2026-12-09/10 (~33 min): verdict **approve**, see below.
 - A claim file's re-run command must be a project's own test
   harness, **never inline code**: `python -c`, `node -e`,
   `bash -c`, `sh -c` and any other `-c`/`-e` argument are refused
@@ -309,6 +309,29 @@ Read-only, by design and by enforcement:
 ~/workspace/venvs/main-venv/bin/python -m pytest tests/ -q
 ~/workspace/venvs/main-venv/bin/python demo.py
 ```
+
+## Verification log
+
+- **MambaBench 32K claim: APPROVE (re-run 2026-12-09/10).**
+  `~/workspace/MambaBench/results/20261209T1839Z-32k.claim.json`
+  (2 runs at 32K) re-run with `--timeout 2100` (23:35–00:08 UTC,
+  ~33 min, inside the cap): observed tests=2, passed=2, failed=0,
+  skipped=0 — no mismatches, verdict **approve** (checked
+  2026-12-10T00:08:16Z). The re-run reproduced the pattern
+  (mamba prompt 31.1 tok/s, decode 8.5, RSS 537 MB; qwen prompt
+  26.5, decode 2.7, RSS 993 MB). Re-run results:
+  `results/20261209T1839Z-32k-rerun.json` in MambaBench. This was
+  the claim file named for the re-run; it is a 2-run 32K claim,
+  not the 12-run one.
+- **MambaBench 12-run claim: still UNKNOWN — not re-run.** The
+  12-run claim (`results/20261209T1805Z.json`, 10 passed /
+  2 failed) has not been re-run with the plumbed `--timeout`.
+  The plumbing is fixed, so it is now verifiable with
+  `--timeout 2100`, but no ~34 min re-run of it has been done.
+  Note its command still carries `--request-timeout 600.0` — the
+  original 32K failures were 600s client timeouts, so a re-run
+  would most likely reproduce 10 passed / 2 failed rather
+  than 12/0.
 
 ## Deviations from DESIGN.md
 
