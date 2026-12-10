@@ -323,15 +323,16 @@ Read-only, by design and by enforcement:
   `results/20261209T1839Z-32k-rerun.json` in MambaBench. This was
   the claim file named for the re-run; it is a 2-run 32K claim,
   not the 12-run one.
-- **MambaBench 12-run claim: still UNKNOWN — not re-run.** The
-  12-run claim (`results/20261209T1805Z.json`, 10 passed /
-  2 failed) has not been re-run with the plumbed `--timeout`.
-  The plumbing is fixed, so it is now verifiable with
-  `--timeout 2100`, but no ~34 min re-run of it has been done.
-  Note its command still carries `--request-timeout 600.0` — the
-  original 32K failures were 600s client timeouts, so a re-run
-  would most likely reproduce 10 passed / 2 failed rather
-  than 12/0.
+- **MambaBench 12-run claim: APPROVE (re-run 2026-12-10).**
+  `~/workspace/MambaBench/results/20261209T1805Z.claim.json`
+  (12 runs, 10 passed / 2 failed) re-run with `--timeout 2100`
+  (02:14–02:46 UTC, ~32 min, inside the cap): observed tests=12,
+  passed=10, failed=2, skipped=0 — no mismatches, verdict
+  **approve** (checked 2026-12-10T02:46:21Z). The two failures
+  reproduced exactly as predicted: mamba-370m @32768 and
+  qwen2.5-0.5b @32768 both timed out at the 600s client timeout
+  in the claim's own command. Re-run results:
+  `results/20261209T1805Z-rerun.json` in MambaBench.
 
 ## Deviations from DESIGN.md
 
