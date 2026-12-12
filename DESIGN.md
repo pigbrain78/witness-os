@@ -282,3 +282,19 @@ instead of hiding it. Three mitigations, in order:
    or also a standing verdict ledger she can read any time?
 4. **Manus Prime:** still blocked pending her word — decide it
    alongside, or keep Witness OS fully independent of it?
+
+## 12. Attestation export (built 2026-12-12)
+
+Witness verdicts can leave the standing ledger as an unsigned
+in-toto Statement with an SLSA-flavoured predicate
+(`witness/attestation.py`). The subject digest is the exact Release
+OS config hash; the predicate embeds the Witness verdict, the Release
+OS check, and the human approval record, each bound by canonical-JSON
+sha-256, plus the export timestamp and a whole-document digest.
+Verification is offline and semantic: bindings and digest must match,
+and the releasable flag must agree with recomputed evidence — fresh
+approve + fresh cleared check + approval for the same config resting
+on that check event. Deny/unknown/stale/blocked evidence cannot
+export as releasable. No signing key, transparency log, or network is
+involved, so verification proves consistency and binding, not
+authorship; anchoring the digest is the operator's trusted step.

@@ -6,6 +6,9 @@
             [--json] [--timeout SECONDS] [--second-witness]
             [--clean-checkout] [--isolated]
     witness verdicts [--ledger PATH] [--limit N] [--verdict V] [--json]
+    witness attest --verdict V.json --release-check C.json --approval A.json
+            --config-sha256 HEX [--out FILE] [--allow-non-releasable]
+    witness verify-attestation FILE [--config-sha256 HEX]
 
 Prints a human-readable report and the verdict JSON. Exit code:
 0 = a verdict was produced (approve, deny, or unknown — a deny is a
@@ -26,6 +29,7 @@ from pathlib import Path
 from typing import List, Optional
 
 from witness import __version__
+from witness.attestation import AttestationError, build_attestation, verify_attestation
 from witness.intake import Claim, hash_file, load_claim_file, load_status_claim
 from witness.ledger import (
     append_verdict,
@@ -213,11 +217,91 @@ def _build_claim(args: argparse.Namespace) -> Claim:
     return claim
 
 
+def _load_json_object(path: str, label: str) -> dict:
+    data = json.loads(Path(path).read_text())
+    if not isinstance(data, dict):
+        raise ValueError(f"{label} file must contain a JSON object: {path}")
+    return data
+
+
+def _main_attest(argv: List[str]) -> int:
+    """`witness attest`: export an unsigned offline attestation."""
+    p = argparse.ArgumentParser(
+        prog="witness attest",
+        description=(
+            "Export a Witness verdict + Release OS check + human approval "
+            "as an unsigned in-toto/SLSA-shaped attestation. No signing "
+            "key, no transparency log, no network."
+        ),
+    )
+    p.add_argument("--verdict", required=True, help="Witness verdict JSON file")
+    p.add_argument("--release-check", required=True, help="Release OS check report JSON file")
+    p.add_argument("--approval", required=True, help="human approval record JSON file")
+    p.add_argument("--config-sha256", required=True, help="exact release config sha-256")
+    p.add_argument("--out", help="write attestation JSON here instead of stdout")
+    p.add_argument("--exported-at", help="export timestamp (ISO-8601; default: now)")
+    p.add_argument("--max-age-seconds", type=float, default=3600)
+    p.add_argument(
+        "--allow-non-releasable",
+        action="store_true",
+        help="export deny/unknown/stale/blocked evidence as explicitly non-releasable",
+    )
+    args = p.parse_args(argv)
+    try:
+        attestation = build_attestation(
+            _load_json_object(args.verdict, "verdict"),
+            _load_json_object(args.release_check, "release check"),
+            _load_json_object(args.approval, "approval"),
+            config_sha256=args.config_sha256,
+            exported_at=args.exported_at,
+            max_age_seconds=args.max_age_seconds,
+            require_releasable=not args.allow_non_releasable,
+        )
+    except (OSError, ValueError, AttestationError) as exc:
+        print(f"witness attest: error: {exc}", file=sys.stderr)
+        return 2
+    text = json.dumps(attestation, indent=2, sort_keys=True)
+    if args.out:
+        Path(args.out).write_text(text + "\n")
+        print(f"attestation written to {args.out} (releasable: {attestation['predicate']['releasable']})")
+    else:
+        print(text)
+    return 0
+
+
+def _main_verify_attestation(argv: List[str]) -> int:
+    """`witness verify-attestation`: offline internal-consistency check."""
+    p = argparse.ArgumentParser(
+        prog="witness verify-attestation",
+        description=(
+            "Verify an unsigned attestation offline: subject, bindings, "
+            "digest, timestamps, and releasable flag must all agree with "
+            "the embedded evidence. Exit 0 = valid and releasable, "
+            "1 = invalid or non-releasable, 2 = unreadable."
+        ),
+    )
+    p.add_argument("attestation", help="attestation JSON file")
+    p.add_argument("--config-sha256", help="expected exact release config sha-256")
+    args = p.parse_args(argv)
+    try:
+        data = _load_json_object(args.attestation, "attestation")
+    except (OSError, ValueError) as exc:
+        print(f"witness verify-attestation: error: {exc}", file=sys.stderr)
+        return 2
+    result = verify_attestation(data, expected_config_sha256=args.config_sha256)
+    print(json.dumps(result, indent=2, sort_keys=True))
+    return 0 if result["valid"] and result["releasable"] else 1
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     if argv is None:
         argv = sys.argv[1:]
     if argv and argv[0] == "verdicts":
         return _main_verdicts(argv[1:])
+    if argv and argv[0] == "attest":
+        return _main_attest(argv[1:])
+    if argv and argv[0] == "verify-attestation":
+        return _main_verify_attestation(argv[1:])
     args = build_parser().parse_args(argv)
     if args.isolated and not isolation_available():
         print(

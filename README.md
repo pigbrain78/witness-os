@@ -235,6 +235,35 @@ Decision rules:
   of what the runner actually printed — pinned by test in
   `tests/test_upgrades.py` (W4).
 
+## Attestation export (offline, unsigned)
+
+A Witness verdict, a Release OS check, and the human approval record
+can be exported as one in-toto/SLSA-shaped attestation JSON, bound to
+the exact release config hash:
+
+```bash
+python -m witness attest --verdict verdict.json \
+    --release-check check.json --approval approval.json \
+    --config-sha256 <exact config sha-256> --out attestation.json
+python -m witness verify-attestation attestation.json \
+    --config-sha256 <exact config sha-256>
+```
+
+Releasable requires a fresh Witness **approve**, a fresh Release OS
+**cleared** check with every gate/check passing, and a human approval
+for the same config hash resting on that check event. Deny, unknown,
+stale, blocked, or mismatched evidence refuses releasable export; with
+`--allow-non-releasable` it exports only as explicitly
+`releasable: false` with reasons named. Tampering with the verdict,
+config digest, approval, release check, or export timestamp fails
+offline verification, and recomputing the digest cannot launder a
+deny into releasable because the verifier recomputes the semantics.
+
+Honest limit: the export is **unsigned** — no signing key, no
+transparency log, no network. Verification proves internal
+consistency and binding, not authorship. Anchor the attestation
+digest in a trusted ledger or commit to detect wholesale replacement.
+
 ## Access model
 
 Read-only, by design and by enforcement:
@@ -296,7 +325,9 @@ Read-only, by design and by enforcement:
   `witness` (orchestration + second witness), `ledger` (NexusOne
   append, fail-soft; vendored `sqlite_backend` fallback only;
   standing ledger default + `read_verdicts`),
-  `cli` (`witness <artifact>`, `witness verdicts`).
+  `attestation` (offline unsigned in-toto/SLSA-shaped export +
+  verification), `cli` (`witness <artifact>`, `witness verdicts`,
+  `witness attest`, `witness verify-attestation`).
 - `tests/` — unit tests plus the ten scenarios.
 - `fixtures/` — the founding-regression evidence (buggy-claim
   STATUS.json, real tsx output), an honest STATUS.json, and a
