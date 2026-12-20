@@ -9,6 +9,12 @@ description = "Witness OS v1 — independent verification agent: re-run, re-deri
 requires-python = ">=3.12"
 dependencies = []
 
+# Spike D signed attestations; without it signing/verify of signed
+# documents fails honestly (IdentityUnavailableError), unsigned v1
+# needs nothing beyond the standard library.
+[project.optional-dependencies]
+identity = ["cryptography>=42"]
+
 [project.scripts]
 witness = "witness.cli:main"
 

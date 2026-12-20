@@ -2,15 +2,18 @@
 
 The export is shaped like an in-toto Statement with an SLSA-flavoured
 predicate, so other tools can read it without learning Witness OS's
-private ledger format. It is deliberately **unsigned**: no signing
-key, no transparency log, no network. Verification therefore proves
-internal consistency and binding — the verdict, release check, human
-approval, exact config hash, and export timestamp all hash together,
-and the releasable flag matches the evidence — it does not prove who
-produced the file. Anyone can rebuild a whole attestation from
-scratch; anchoring the attestation digest somewhere trusted (a ledger
-event, a commit, a future signature) is what makes later tampering
-detectable against that anchor. That limit is stated in every export.
+private ledger format. Unsigned v1 remains the default and is
+unchanged: verification proves internal consistency and binding, not
+authorship. Spike D adds optional signed v2: an Ed25519 signature
+block (``witness.local_identity``, key outside any repo) over the
+canonical attestation bytes. Verification modes are distinct and
+never silently upgraded: ``unsigned``, ``signed-untrusted-key``
+(signature valid, key not in the caller's registry),
+``signed-trusted`` (valid + fingerprint registered), and
+``signed-invalid`` (tampered/wrong key; fails closed). A signature
+proves the holder of that key exported these exact bytes — not legal
+identity, and not that the underlying verdict is correct. No
+transparency log, no network.
 
 Releasable means all of:
 - the Witness verdict is ``approve`` and fresh at export time;
@@ -34,6 +37,15 @@ from typing import Any, Dict, List, Optional
 
 STATEMENT_TYPE = "https://in-toto.io/Statement/v1"
 PREDICATE_TYPE = "https://witness-os.local/attestation/witness-release/v1"
+PREDICATE_TYPE_V2 = "https://witness-os.local/attestation/witness-release/v2"
+SIGNATURE_DOMAIN = "witness-release-attestation-v2"
+
+from .local_identity import (  # noqa: E402
+    SIGNED_WARNING,
+    IdentityError,
+    load_registry,
+    verify_signature_block,
+)
 DEFAULT_MAX_AGE_SECONDS = 3600
 _FUTURE_SKEW_SECONDS = 300
 
@@ -207,13 +219,17 @@ def build_attestation(
     exported_at: Optional[str] = None,
     max_age_seconds: float = DEFAULT_MAX_AGE_SECONDS,
     require_releasable: bool = True,
+    signer: Any = None,
+    signed_at: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Build an unsigned in-toto/SLSA-shaped attestation.
+    """Build an in-toto/SLSA-shaped attestation (unsigned v1 default).
 
     With ``require_releasable`` (the default) deny/unknown/stale/
     blocked/mismatched evidence raises instead of exporting. Without
     it, such evidence exports only with ``releasable: false`` and the
-    reasons named.
+    reasons named — signing never launders it into releasable.
+    ``signer`` is a ``local_identity.LocalIdentity``; when given, the
+    export is signed v2.
     """
     exported_dt = _parse_time(exported_at) if exported_at else datetime.now(timezone.utc)
     if exported_dt is None:
@@ -261,14 +277,52 @@ def build_attestation(
                 "approvalSha256": sha256_canonical(approval),
                 "configSha256": config_sha256,
             },
-            "unsigned": True,
-            "warning": UNSIGNED_WARNING,
+            "unsigned": signer is None,
+            "warning": UNSIGNED_WARNING if signer is None else SIGNED_WARNING,
         },
     }
+    if signer is not None:
+        statement["predicateType"] = PREDICATE_TYPE_V2
     statement["predicate"]["attestationDigest"] = {
-        "sha256": sha256_canonical(statement)
+        "sha256": sha256_canonical(_statement_core(statement))
     }
+    if signer is not None:
+        statement["predicate"]["signature"] = signer.signature_block(
+            SIGNATURE_DOMAIN, _statement_core(statement), signed_at=signed_at)
     return statement
+
+
+def _statement_core(attestation: Dict[str, Any]) -> Dict[str, Any]:
+    """Canonical signed/digested bytes' value: all but digest+signature."""
+    core = copy.deepcopy(attestation)
+    predicate = core.get("predicate")
+    if isinstance(predicate, dict):
+        predicate.pop("attestationDigest", None)
+        predicate.pop("signature", None)
+    return core
+
+
+def sign_attestation(attestation: Dict[str, Any], signer: Any, *,
+                     signed_at: Optional[str] = None) -> Dict[str, Any]:
+    """Return a signed-v2 copy of an (unsigned or signed) attestation.
+
+    The evidence, releasable flag, and timestamps are untouched; only
+    predicateType/unsigned/warning/digest/signature change. Signing a
+    non-releasable attestation keeps it non-releasable.
+    """
+    if not isinstance(attestation, dict) or not isinstance(
+            attestation.get("predicate"), dict):
+        raise AttestationError("attestation is not a JSON object with predicate")
+    signed = copy.deepcopy(attestation)
+    signed["predicateType"] = PREDICATE_TYPE_V2
+    signed["predicate"]["unsigned"] = False
+    signed["predicate"]["warning"] = SIGNED_WARNING
+    signed["predicate"].pop("signature", None)
+    signed["predicate"]["attestationDigest"] = {
+        "sha256": sha256_canonical(_statement_core(signed))}
+    signed["predicate"]["signature"] = signer.signature_block(
+        SIGNATURE_DOMAIN, _statement_core(signed), signed_at=signed_at)
+    return signed
 
 
 def verify_attestation(
@@ -277,24 +331,35 @@ def verify_attestation(
     expected_config_sha256: Optional[str] = None,
     now: Optional[datetime] = None,
     max_age_seconds: Optional[float] = None,
+    trusted_registry: Any = None,
+    require_trusted_signature: bool = False,
 ) -> Dict[str, Any]:
-    """Verify an attestation offline. Returns {valid, releasable, errors}.
+    """Verify an attestation offline.
 
-    ``valid`` means the document is internally consistent: subject,
-    bindings, digest, timestamps, and the releasable flag all agree
-    with the embedded evidence. It does not prove authorship (the
-    export is unsigned by design).
+    Returns {valid, releasable, errors, signatureMode,
+    signerFingerprint, ...}. ``valid`` means internally consistent
+    (subject, bindings, digest, timestamps, releasable flag agree
+    with embedded evidence) and, when signed, the signature verifies.
+    ``trusted_registry`` is a registry dict or path (see
+    ``local_identity``); without it a valid signature is labelled
+    ``signed-untrusted-key``, never trusted. With
+    ``require_trusted_signature`` anything but ``signed-trusted``
+    fails closed. Raises IdentityUnavailableError when a signed
+    attestation is verified without ``cryptography`` installed.
     """
     errors: List[str] = []
     if not isinstance(attestation, dict):
-        return {"valid": False, "releasable": False, "errors": ["attestation is not a JSON object"]}
+        return {"valid": False, "releasable": False, "errors": ["attestation is not a JSON object"],
+                "signatureMode": "unsigned", "signerFingerprint": None}
     if attestation.get("_type") != STATEMENT_TYPE:
         errors.append(f"_type is not {STATEMENT_TYPE}")
-    if attestation.get("predicateType") != PREDICATE_TYPE:
-        errors.append(f"predicateType is not {PREDICATE_TYPE}")
+    predicate_type = attestation.get("predicateType")
+    if predicate_type not in (PREDICATE_TYPE, PREDICATE_TYPE_V2):
+        errors.append(f"predicateType is not {PREDICATE_TYPE} or {PREDICATE_TYPE_V2}")
     predicate = attestation.get("predicate")
     if not isinstance(predicate, dict):
-        return {"valid": False, "releasable": False, "errors": errors + ["predicate missing"]}
+        return {"valid": False, "releasable": False, "errors": errors + ["predicate missing"],
+                "signatureMode": "unsigned", "signerFingerprint": None}
     subject = attestation.get("subject")
     subject_digest = None
     if isinstance(subject, list) and len(subject) == 1 and isinstance(subject[0], dict):
@@ -369,13 +434,41 @@ def verify_attestation(
 
     digest_field = predicate.get("attestationDigest")
     claimed_digest = digest_field.get("sha256") if isinstance(digest_field, dict) else None
-    without_digest = copy.deepcopy(attestation)
-    try:
-        del without_digest["predicate"]["attestationDigest"]
-    except (KeyError, TypeError):
-        pass
-    if claimed_digest != sha256_canonical(without_digest):
+    if claimed_digest != sha256_canonical(_statement_core(attestation)):
         errors.append("attestation digest mismatch — document was altered after export")
+
+    signature = predicate.get("signature")
+    signature_mode = "unsigned"
+    signer_fingerprint = None
+    if predicate_type == PREDICATE_TYPE:
+        if signature is not None:
+            errors.append("v1 attestation carries a signature block")
+            signature_mode = "signed-invalid"
+        if predicate.get("unsigned") is not True:
+            errors.append("v1 attestation does not declare unsigned: true")
+    elif predicate_type == PREDICATE_TYPE_V2:
+        if predicate.get("unsigned") is not False:
+            errors.append("v2 attestation does not declare unsigned: false")
+        if signature is None:
+            errors.append("v2 attestation has no signature block")
+            signature_mode = "signed-invalid"
+        else:
+            registry = trusted_registry
+            if registry is not None and not isinstance(registry, dict):
+                try:
+                    registry = load_registry(registry)
+                except IdentityError as exc:
+                    errors.append(str(exc))
+                    registry = {}
+            outcome = verify_signature_block(
+                signature, SIGNATURE_DOMAIN, _statement_core(attestation),
+                registry=registry)
+            signature_mode = outcome["mode"]
+            signer_fingerprint = outcome["fingerprint"]
+            errors.extend(outcome["errors"])
+    if require_trusted_signature and signature_mode != "signed-trusted":
+        errors.append(
+            f"trusted signature required but signatureMode is {signature_mode}")
 
     valid = not errors
     return {
@@ -383,6 +476,8 @@ def verify_attestation(
         "releasable": bool(valid and claimed_releasable is True and not semantic_errors),
         "errors": errors,
         "semanticErrors": semantic_errors,
-        "unsigned": True,
-        "warning": UNSIGNED_WARNING,
+        "unsigned": signature_mode == "unsigned",
+        "signatureMode": signature_mode,
+        "signerFingerprint": signer_fingerprint,
+        "warning": UNSIGNED_WARNING if signature_mode == "unsigned" else SIGNED_WARNING,
     }

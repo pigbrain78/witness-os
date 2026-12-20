@@ -235,7 +235,7 @@ Decision rules:
   of what the runner actually printed — pinned by test in
   `tests/test_upgrades.py` (W4).
 
-## Attestation export (offline, unsigned)
+## Attestation export (offline; unsigned v1, signed v2 Spike D)
 
 A Witness verdict, a Release OS check, and the human approval record
 can be exported as one in-toto/SLSA-shaped attestation JSON, bound to
@@ -247,6 +247,10 @@ python -m witness attest --verdict verdict.json \
     --config-sha256 <exact config sha-256> --out attestation.json
 python -m witness verify-attestation attestation.json \
     --config-sha256 <exact config sha-256>
+# Signed v2 (Spike D): one-time local key ceremony, then --sign.
+python -m witness identity-init --label local-operator
+python -m witness attest ... --sign --out attestation.json
+python -m witness verify-attestation attestation.json --require-trusted
 ```
 
 Releasable requires a fresh Witness **approve**, a fresh Release OS
@@ -259,10 +263,21 @@ config digest, approval, release check, or export timestamp fails
 offline verification, and recomputing the digest cannot launder a
 deny into releasable because the verifier recomputes the semantics.
 
-Honest limit: the export is **unsigned** — no signing key, no
-transparency log, no network. Verification proves internal
-consistency and binding, not authorship. Anchor the attestation
-digest in a trusted ledger or commit to detect wholesale replacement.
+Unsigned v1 proves internal consistency and binding, not authorship.
+Signed v2 adds an Ed25519 signature block over the canonical
+attestation bytes (`witness/local_identity.py`, vendored identically
+into ReleaseOS and SkillGate; optional `cryptography` extra). The
+private key lives outside any repo (`~/.config/spike-d/identity.key`,
+mode 600 in a 700 directory, or `SPIKE_D_PRIVATE_KEY_HEX` /
+`SPIKE_D_PRIVATE_KEY_FILE`); the public fingerprint registry is
+`~/.config/spike-d/registry.json`. Verification reports
+`signatureMode`: `unsigned`, `signed-untrusted-key` (valid signature,
+key not registered), `signed-trusted`, or `signed-invalid`
+(tampered/wrong key — fails closed; deny/unknown/stale still cannot
+verify as releasable, signed or not). Honest limit: a signature
+proves the holder of that key exported these exact bytes — not legal
+identity, and not that the underlying verdict is correct. No
+transparency log, no network.
 
 ## Access model
 
@@ -325,9 +340,11 @@ Read-only, by design and by enforcement:
   `witness` (orchestration + second witness), `ledger` (NexusOne
   append, fail-soft; vendored `sqlite_backend` fallback only;
   standing ledger default + `read_verdicts`),
-  `attestation` (offline unsigned in-toto/SLSA-shaped export +
-  verification), `cli` (`witness <artifact>`, `witness verdicts`,
-  `witness attest`, `witness verify-attestation`).
+  `attestation` (offline in-toto/SLSA-shaped export + verification,
+  unsigned v1 / signed v2), `local_identity` (Spike D Ed25519 key,
+  registry, sign/verify), `cli` (`witness <artifact>`,
+  `witness verdicts`, `witness attest`, `witness verify-attestation`,
+  `witness identity-init`).
 - `tests/` — unit tests plus the ten scenarios.
 - `fixtures/` — the founding-regression evidence (buggy-claim
   STATUS.json, real tsx output), an honest STATUS.json, and a

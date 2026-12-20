@@ -7,8 +7,10 @@
             [--clean-checkout] [--isolated]
     witness verdicts [--ledger PATH] [--limit N] [--verdict V] [--json]
     witness attest --verdict V.json --release-check C.json --approval A.json
-            --config-sha256 HEX [--out FILE] [--allow-non-releasable]
+            --config-sha256 HEX [--out FILE] [--allow-non-releasable] [--sign]
     witness verify-attestation FILE [--config-sha256 HEX]
+            [--registry FILE] [--require-trusted]
+    witness identity-init [--label NAME]   (Spike D key ceremony, local only)
 
 Prints a human-readable report and the verdict JSON. Exit code:
 0 = a verdict was produced (approve, deny, or unknown — a deny is a
@@ -30,6 +32,9 @@ from typing import List, Optional
 
 from witness import __version__
 from witness.attestation import AttestationError, build_attestation, verify_attestation
+from witness.local_identity import (IdentityError, IdentityUnavailableError,
+                                    default_registry_path, ensure_local_identity,
+                                    load_identity, load_registry)
 from witness.intake import Claim, hash_file, load_claim_file, load_status_claim
 from witness.ledger import (
     append_verdict,
@@ -225,13 +230,15 @@ def _load_json_object(path: str, label: str) -> dict:
 
 
 def _main_attest(argv: List[str]) -> int:
-    """`witness attest`: export an unsigned offline attestation."""
+    """`witness attest`: export an offline attestation (unsigned v1,
+    or signed v2 with --sign using the local Spike D identity)."""
     p = argparse.ArgumentParser(
         prog="witness attest",
         description=(
             "Export a Witness verdict + Release OS check + human approval "
-            "as an unsigned in-toto/SLSA-shaped attestation. No signing "
-            "key, no transparency log, no network."
+            "as an in-toto/SLSA-shaped attestation: unsigned v1 by "
+            "default, signed v2 with --sign (local Ed25519 key outside "
+            "any repo). No transparency log, no network."
         ),
     )
     p.add_argument("--verdict", required=True, help="Witness verdict JSON file")
@@ -246,8 +253,12 @@ def _main_attest(argv: List[str]) -> int:
         action="store_true",
         help="export deny/unknown/stale/blocked evidence as explicitly non-releasable",
     )
+    p.add_argument("--sign", action="store_true",
+                   help="sign as v2 with the local identity (~/.config/spike-d/)")
+    p.add_argument("--signer-label", default="local-operator")
     args = p.parse_args(argv)
     try:
+        signer = load_identity(args.signer_label) if args.sign else None
         attestation = build_attestation(
             _load_json_object(args.verdict, "verdict"),
             _load_json_object(args.release_check, "release check"),
@@ -256,25 +267,28 @@ def _main_attest(argv: List[str]) -> int:
             exported_at=args.exported_at,
             max_age_seconds=args.max_age_seconds,
             require_releasable=not args.allow_non_releasable,
+            signer=signer,
         )
-    except (OSError, ValueError, AttestationError) as exc:
+    except (OSError, ValueError, AttestationError, IdentityError,
+            IdentityUnavailableError) as exc:
         print(f"witness attest: error: {exc}", file=sys.stderr)
         return 2
     text = json.dumps(attestation, indent=2, sort_keys=True)
     if args.out:
         Path(args.out).write_text(text + "\n")
-        print(f"attestation written to {args.out} (releasable: {attestation['predicate']['releasable']})")
+        mode = "signed v2" if args.sign else "unsigned v1"
+        print(f"attestation written to {args.out} (releasable: {attestation['predicate']['releasable']}, {mode})")
     else:
         print(text)
     return 0
 
 
 def _main_verify_attestation(argv: List[str]) -> int:
-    """`witness verify-attestation`: offline internal-consistency check."""
+    """`witness verify-attestation`: offline consistency + signature check."""
     p = argparse.ArgumentParser(
         prog="witness verify-attestation",
         description=(
-            "Verify an unsigned attestation offline: subject, bindings, "
+            "Verify an attestation offline (unsigned v1 or signed v2): "
             "digest, timestamps, and releasable flag must all agree with "
             "the embedded evidence. Exit 0 = valid and releasable, "
             "1 = invalid or non-releasable, 2 = unreadable."
@@ -282,15 +296,50 @@ def _main_verify_attestation(argv: List[str]) -> int:
     )
     p.add_argument("attestation", help="attestation JSON file")
     p.add_argument("--config-sha256", help="expected exact release config sha-256")
+    p.add_argument("--registry", help="public-key registry JSON "
+                   "(default: ~/.config/spike-d/registry.json if present)")
+    p.add_argument("--require-trusted", action="store_true",
+                   help="fail unless signatureMode is signed-trusted")
     args = p.parse_args(argv)
     try:
         data = _load_json_object(args.attestation, "attestation")
-    except (OSError, ValueError) as exc:
+        registry = load_registry(args.registry) if args.registry else (
+            load_registry() if default_registry_path().exists() else None)
+        result = verify_attestation(
+            data, expected_config_sha256=args.config_sha256,
+            trusted_registry=registry,
+            require_trusted_signature=args.require_trusted)
+    except (OSError, ValueError, IdentityError, IdentityUnavailableError) as exc:
         print(f"witness verify-attestation: error: {exc}", file=sys.stderr)
         return 2
-    result = verify_attestation(data, expected_config_sha256=args.config_sha256)
     print(json.dumps(result, indent=2, sort_keys=True))
     return 0 if result["valid"] and result["releasable"] else 1
+
+
+def _main_identity_init(argv: List[str]) -> int:
+    """`witness identity-init`: explicit Spike D key ceremony.
+
+    Creates ~/.config/spike-d/identity.key (600, dir 700) and registers
+    the public key, or loads the existing key untouched. Prints only
+    the public fingerprint — never key material.
+    """
+    p = argparse.ArgumentParser(prog="witness identity-init")
+    p.add_argument("--label", default="local-operator")
+    args = p.parse_args(argv)
+    try:
+        identity = ensure_local_identity(args.label)
+    except (OSError, IdentityError, IdentityUnavailableError) as exc:
+        print(f"witness identity-init: error: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps({
+        "label": args.label,
+        "fingerprint": identity.fingerprint,
+        "fingerprintShort": identity.fingerprint[:16],
+        "registry": str(default_registry_path()),
+        "note": "private key stays outside any repo; signature proves "
+                "key-holder approval, not legal identity",
+    }, indent=2, sort_keys=True))
+    return 0
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -300,6 +349,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         return _main_verdicts(argv[1:])
     if argv and argv[0] == "attest":
         return _main_attest(argv[1:])
+    if argv and argv[0] == "identity-init":
+        return _main_identity_init(argv[1:])
     if argv and argv[0] == "verify-attestation":
         return _main_verify_attestation(argv[1:])
     args = build_parser().parse_args(argv)
