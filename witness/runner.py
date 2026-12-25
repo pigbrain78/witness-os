@@ -65,40 +65,116 @@ def isolation_available() -> bool:
     return shutil.which("bwrap") is not None
 
 
-# Bubblewrap sandbox for --isolated re-runs. Unshares the user, net
-# and pid namespaces, bind-mounts the system read-only, the run
-# directory read-write, and nothing else; HOME points at a tmpfs
-# so the harness cannot write into the user's real home. There is
-# deliberately no --proc: mounting /proc is refused on this host
-# (Operation not permitted), so the sandbox runs without /proc.
-# The sandbox does NOT hide the contents of $HOME (read-only) from
-# the harness — it removes network access, it is not a secrecy
-# boundary. See README.md.
-def _bwrap_prefix(cwd: Optional[Path]) -> List[str]:
+# Bubblewrap sandbox for --isolated re-runs (SEC-004). Unshares the
+# user, net, pid, ipc and uts namespaces and bind-mounts ONLY:
+#   * /usr read-only (system interpreter/libraries) + /bin, /lib,
+#     /lib64 symlinks, and a short allowlist of /etc files;
+#   * the run directory, read-write (the harness's own tree — the
+#     one subtree deliberately exposed, so point --cwd at the
+#     project, not at a parent full of other projects);
+#   * the harness executable's runtime root read-only, when it
+#     lives outside /usr (e.g. a venv: <venv>/bin/python binds
+#     <venv> only, for pyvenv.cfg + site-packages).
+# The user's real home is NOT mounted: /home is a fresh tmpfs and
+# HOME is an empty synthetic /home/sandbox on it, so ~/.ssh, other
+# projects and documents are simply absent inside. (When the run
+# dir or venv sits under the real home, bwrap creates the empty
+# parent chain to reach it; siblings stay absent.) /opt as a whole
+# is likewise not mounted. The environment is cleared except for
+# HOME/PATH/TMPDIR/LANG/PYTHONNOUSERSITE, so host env secrets do
+# not leak in either. There is deliberately no --proc: mounting
+# /proc is refused on this host (Operation not permitted).
+_SANDBOX_HOME = "/home/sandbox"
+# Already covered by the /usr bind + symlinks below.
+_SYSTEM_ROOTS = (Path("/usr"), Path("/bin"), Path("/lib"),
+                 Path("/lib64"), Path("/sbin"))
+# /etc files runtimes actually need (passwd/group for uid lookup,
+# ld cache, CA certs, timezone). Not the whole of /etc.
+_ETC_ALLOWLIST = ("/etc/passwd", "/etc/group", "/etc/nsswitch.conf",
+                  "/etc/ld.so.cache", "/etc/localtime",
+                  "/etc/ssl/certs", "/etc/ca-certificates")
+
+
+def _is_within(path: Path, root: Path) -> bool:
+    return path == root or root in path.parents
+
+
+def _runtime_bind(exe_path: Path, cwd: Optional[Path]) -> List[str]:
+    """Read-only bind for a non-system executable's runtime, or [].
+
+    A ``<root>/bin/<tool>`` layout whose root carries a pyvenv.cfg
+    or a lib/ dir (venv, pyenv/nvm-style install, /opt/<tool>)
+    binds that root only. Anything else binds the executable file
+    alone. Never binds the real home, an ancestor of it, /, /home
+    or /opt itself — a tool that only works with the whole home
+    mounted fails inside the sandbox instead of widening it.
+    """
+    if not exe_path.is_absolute():
+        return []  # relative to the run dir, which is bound already
+    if any(_is_within(exe_path, root) for root in _SYSTEM_ROOTS):
+        return []
+    if cwd is not None and _is_within(exe_path, cwd):
+        return []  # inside the run dir, bound read-write already
     home = Path.home()
+    forbidden = {Path("/"), Path("/home"), Path("/opt"), home, *home.parents}
+    parent = exe_path.parent
+    if parent.name in ("bin", "sbin"):
+        root = parent.parent
+        if root not in forbidden and (
+            (root / "pyvenv.cfg").exists() or (root / "lib").is_dir()
+        ):
+            return ["--ro-bind", str(root), str(root)]
+    return ["--ro-bind", str(exe_path), str(exe_path)]
+
+
+def _bwrap_prefix(cwd: Optional[Path], exe_path: Optional[Path] = None) -> List[str]:
+    if cwd is not None:
+        cwd = Path(cwd).absolute()
+        home = Path.home()
+        if _is_within(home, cwd):
+            raise ValueError(
+                f"isolated run directory {cwd} is the home directory "
+                "or an ancestor of it; binding it would expose the "
+                "whole home — point --cwd at the project directory"
+            )
+    path_dirs = ["/usr/local/bin", "/usr/bin", "/bin"]
+    runtime: List[str] = []
+    if exe_path is not None:
+        runtime = _runtime_bind(Path(exe_path), cwd)
+        if runtime and str(Path(exe_path).parent) not in path_dirs:
+            path_dirs.insert(0, str(Path(exe_path).parent))
     prefix = [
         "bwrap",
         "--unshare-user",
         "--unshare-net",
         "--unshare-pid",
+        "--unshare-ipc",
+        "--unshare-uts",
         "--die-with-parent",
+        "--new-session",
+        "--clearenv",
+        "--setenv", "HOME", _SANDBOX_HOME,
+        "--setenv", "PATH", ":".join(path_dirs),
+        "--setenv", "TMPDIR", "/tmp",
+        "--setenv", "LANG", "C.UTF-8",
+        "--setenv", "PYTHONNOUSERSITE", "1",
         "--ro-bind", "/usr", "/usr",
         "--symlink", "usr/bin", "/bin",
         "--symlink", "usr/lib", "/lib",
         "--symlink", "usr/lib64", "/lib64",
-        "--ro-bind", "/etc", "/etc",
+    ]
+    for etc_path in _ETC_ALLOWLIST:
+        prefix += ["--ro-bind-try", etc_path, etc_path]
+    prefix += [
         "--dev", "/dev",
         "--tmpfs", "/tmp",
-        "--setenv", "HOME", "/tmp",
+        # Empty synthetic home; real /home contents are not mounted.
+        "--tmpfs", "/home",
+        "--dir", _SANDBOX_HOME,
     ]
-    if Path("/opt").exists():
-        prefix += ["--ro-bind", "/opt", "/opt"]
-    # $HOME read-only, so a venv python or tool under the home dir
-    # still resolves; the run directory is bound read-write over
-    # it afterwards (later binds win for that subtree).
-    prefix += ["--ro-bind", str(home), str(home)]
+    prefix += runtime
     if cwd is not None:
-        prefix += ["--bind", str(cwd), str(cwd)]
+        prefix += ["--bind", str(cwd), str(cwd), "--chdir", str(cwd)]
     return prefix + ["--"]
 
 
@@ -119,7 +195,9 @@ def run_command(
     Captured stdout/stderr are capped at _MAX_OUTPUT chars, tail-only.
 
     isolated=True runs the command under bubblewrap with no network
-    (user/net/pid namespaces, system read-only, run dir read-write).
+    and no access to the real home directory (user/net/pid/ipc/uts
+    namespaces, /usr + allowlisted runtime read-only, empty
+    synthetic HOME, cleared environment, run dir read-write).
     Raises RunnerMissingError when bwrap is not on PATH — the CLI
     pre-checks this and exits 2 with the honest message; this is
     the backstop for direct callers. A flag that claimed isolation
@@ -140,7 +218,8 @@ def run_command(
         if not cwd.is_dir():
             raise NotADirectoryError(f"cwd is not a directory: {cwd}")
     exe = command[0]
-    if shutil.which(exe) is None:
+    exe_found = shutil.which(exe)
+    if exe_found is None:
         raise RunnerMissingError(f"runner not found on PATH: {exe}")
     if isolated:
         if not isolation_available():
@@ -153,7 +232,17 @@ def run_command(
         # unset: the sandbox inherits the process cwd, so it must
         # exist inside the sandbox.
         bind_cwd = Path(cwd) if cwd is not None else Path.cwd()
-        command = _bwrap_prefix(bind_cwd) + list(command)
+        # Resolve the executable to the absolute path found on the
+        # host so the sandbox can allowlist exactly its runtime
+        # (e.g. a venv) instead of mounting the home it lives in.
+        # Unresolved on purpose: a venv python is a symlink to the
+        # system interpreter, and CPython finds pyvenv.cfg via the
+        # venv path, so that path must exist inside the sandbox.
+        exe_path = Path(exe_found)
+        inner = list(command)
+        if exe_path.is_absolute():
+            inner[0] = str(exe_path)
+        command = _bwrap_prefix(bind_cwd, exe_path) + inner
     try:
         proc = subprocess.run(
             command,

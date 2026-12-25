@@ -94,7 +94,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--isolated",
         action="store_true",
-        help="re-run under bubblewrap with no network (user/net/pid namespaces); exits 2 when bwrap is unavailable",
+        help="re-run under bubblewrap with no network and no access to the real home (synthetic HOME, allowlisted runtime); exits 2 when bwrap is unavailable",
     )
     p.add_argument("--version", action="version", version=f"witness-os {__version__}")
     return p

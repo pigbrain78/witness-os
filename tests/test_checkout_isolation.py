@@ -22,9 +22,15 @@ ROOT = Path(__file__).resolve().parent.parent
 FIXTURES = ROOT / "fixtures"
 HONEST_PROJECT = FIXTURES / "honest_project"
 
+from witness import runner as runner_mod
 from witness.checkout import CheckoutError, prepare_checkout
 from witness.intake import Claim, hash_file
-from witness.runner import isolation_available, run_command
+from witness.runner import (
+    RunnerMissingError,
+    _bwrap_prefix,
+    isolation_available,
+    run_command,
+)
 from witness.witness import second_witness, verify
 
 
@@ -284,3 +290,98 @@ def test_cli_isolated_without_bwrap_exits_2(tmp_path):
     assert proc.returncode == 2
     assert "network isolation is unavailable" in proc.stderr
     assert "bwrap" in proc.stderr
+
+
+# --- SEC-004: the sandbox must not mount the real home -----------------------
+# Previously _bwrap_prefix bind-mounted $HOME (and all of /opt)
+# read-only, so an isolated harness could read ~/.ssh and every
+# other project: network isolation with no confidentiality boundary.
+
+
+def _bind_sources(prefix):
+    return [
+        prefix[i + 1]
+        for i, arg in enumerate(prefix)
+        if arg in ("--bind", "--ro-bind", "--ro-bind-try")
+    ]
+
+
+def test_bwrap_prefix_never_mounts_home_or_opt(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    prefix = _bwrap_prefix(project, Path("/usr/bin/python3"))
+    sources = _bind_sources(prefix)
+    assert str(Path.home()) not in sources
+    assert str(Path.home()) not in prefix
+    assert "/opt" not in sources
+    assert "/etc" not in sources  # allowlisted /etc files only
+    # Network isolation kept, empty synthetic HOME on a tmpfs /home.
+    assert "--unshare-net" in prefix
+    assert prefix[prefix.index("HOME") + 1] == "/home/sandbox"
+    assert prefix[prefix.index("--tmpfs") + 1] == "/tmp"
+    assert "/home" in [prefix[i + 1] for i, a in enumerate(prefix)
+                        if a == "--tmpfs"]
+    assert "--clearenv" in prefix
+
+
+def test_bwrap_prefix_allowlist_venv_runtime_only(tmp_path):
+    venv = tmp_path / "venv"
+    (venv / "bin").mkdir(parents=True)
+    (venv / "bin" / "python").write_text("")
+    (venv / "pyvenv.cfg").write_text("home = /usr/bin\n")
+    project = tmp_path / "project"
+    project.mkdir()
+    prefix = _bwrap_prefix(project, venv / "bin" / "python")
+    sources = _bind_sources(prefix)
+    assert str(venv) in sources  # interpreter + site-packages
+    assert str(tmp_path) not in sources  # not the parent tree
+    assert str(Path.home()) not in sources
+
+
+def test_bwrap_prefix_refuses_home_as_run_dir():
+    with pytest.raises(ValueError, match="home directory"):
+        _bwrap_prefix(Path.home(), Path("/usr/bin/python3"))
+    with pytest.raises(ValueError, match="home directory"):
+        _bwrap_prefix(Path.home().parent, Path("/usr/bin/python3"))
+
+
+def test_isolated_run_cannot_see_home_sibling_or_env(tmp_path, monkeypatch):
+    if not isolation_available():
+        pytest.skip("bwrap not available on this host")
+    project = tmp_path / "project"
+    project.mkdir()
+    sentinel = tmp_path / "secret.txt"
+    sentinel.write_text("not for the harness")
+    monkeypatch.setenv("WITNESS_TEST_SECRET", "leakme")
+    probe = (
+        "import json, os; print(json.dumps({"
+        "'home': os.environ.get('HOME'),"
+        "'home_entries': sorted(os.listdir(os.environ['HOME'])),"
+        f"'sentinel_visible': os.path.exists({str(sentinel)!r}),"
+        "'env_secret': os.environ.get('WITNESS_TEST_SECRET')}))"
+    )
+    result = run_command(
+        [sys.executable, "-c", probe], cwd=project, isolated=True
+    )
+    assert result.exit_code == 0, result.output
+    seen = json.loads(result.stdout.strip().splitlines()[-1])
+    assert seen == {
+        "home": "/home/sandbox",
+        "home_entries": [],
+        "sentinel_visible": False,
+        "env_secret": None,
+    }
+
+
+def test_isolated_refuses_when_bwrap_unavailable(tmp_path, monkeypatch):
+    """No silent fallback to an unsandboxed run (existing control)."""
+    monkeypatch.setattr(runner_mod, "isolation_available", lambda: False)
+    marker = tmp_path / "ran.txt"
+    with pytest.raises(RunnerMissingError, match="not silently skipped"):
+        run_command(
+            [sys.executable, "-c",
+             f"open({str(marker)!r}, 'w').write('ran')"],
+            cwd=tmp_path,
+            isolated=True,
+        )
+    assert not marker.exists()

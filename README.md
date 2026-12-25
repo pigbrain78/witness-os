@@ -30,14 +30,22 @@ deploys. Design: [DESIGN.md](DESIGN.md).
   durable part of the record — the path alone proves nothing once
   the temp dir is gone.
 - Network-isolated re-runs (`--isolated`) run the harness under
-  bubblewrap (`bwrap`, present on this Linux host): user/net/pid
-  namespaces, system read-only, run directory read-write, no
-  network, HOME on a tmpfs. `/proc` is not mounted — this host
-  refuses the mount — so the sandbox runs without it. The sandbox
-  removes network access; it does **not** hide the read-only
-  contents of `$HOME` from the harness, so it is not a secrecy
-  boundary. When `bwrap` is not available the flag exits 2 and
-  runs nothing, rather than claiming isolation it cannot enforce.
+  bubblewrap (`bwrap`, present on this Linux host): user/net/pid/
+  ipc/uts namespaces, no network, `/usr` plus an allowlist of
+  `/etc` files read-only, the run directory read-write, and —
+  when the harness executable lives outside `/usr`, e.g. a venv
+  python — only that runtime root read-only. The real `$HOME` is
+  **not mounted** (nor is `/opt` as a whole): `/home` is a fresh
+  tmpfs and `HOME` is an empty synthetic `/home/sandbox`, and the
+  environment is cleared except for HOME/PATH/TMPDIR/LANG/
+  PYTHONNOUSERSITE, so `~/.ssh`, other projects and host env
+  secrets are absent inside. The run directory itself is exposed
+  read-write by design — point `--cwd` at the project, not a
+  parent tree; a run dir that is `$HOME` or an ancestor of it is
+  refused. `/proc` is not mounted — this host refuses the mount —
+  so the sandbox runs without it. When `bwrap` is not available
+  the flag exits 2 and runs nothing, rather than claiming
+  isolation it cannot enforce.
 - Every verdict is sealed in a **standing ledger** at
   `~/.local/share/witness-os/verdicts.sqlite` (NexusOne
   hash-chained SQLite), readable any time with
