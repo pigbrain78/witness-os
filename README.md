@@ -243,7 +243,7 @@ Decision rules:
   of what the runner actually printed — pinned by test in
   `tests/test_upgrades.py` (W4).
 
-## Attestation export (offline; unsigned v1, signed v2 Spike D)
+## Attestation export (offline; unsigned v1, signed v2)
 
 A Witness verdict, a Release OS check, and the human approval record
 can be exported as one in-toto/SLSA-shaped attestation JSON, bound to
@@ -255,7 +255,8 @@ python -m witness attest --verdict verdict.json \
     --config-sha256 <exact config sha-256> --out attestation.json
 python -m witness verify-attestation attestation.json \
     --config-sha256 <exact config sha-256>
-# Signed v2 (Spike D): one-time local key ceremony, then --sign.
+# Signed v2: one-time local key ceremony (mints a fresh distinct
+# witness-os key), then --sign.
 python -m witness identity-init --label local-operator
 python -m witness attest ... --sign --out attestation.json
 python -m witness verify-attestation attestation.json --require-trusted
@@ -273,12 +274,20 @@ deny into releasable because the verifier recomputes the semantics.
 
 Unsigned v1 proves internal consistency and binding, not authorship.
 Signed v2 adds an Ed25519 signature block over the canonical
-attestation bytes (`witness/local_identity.py`, vendored identically
-into ReleaseOS and SkillGate; optional `cryptography` extra). The
-private key lives outside any repo (`~/.config/spike-d/identity.key`,
-mode 600 in a 700 directory, or `SPIKE_D_PRIVATE_KEY_HEX` /
-`SPIKE_D_PRIVATE_KEY_FILE`); the public fingerprint registry is
-`~/.config/spike-d/registry.json`. Verification reports
+attestation bytes (`witness/local_identity.py`; optional
+`cryptography` extra). SEC-025 role separation: Witness OS has its
+own signer, distinct from Release OS and SkillGate. The private key
+lives outside any repo (`~/.config/witness-os/identity.key`, mode
+600 in a 700 directory, or `WITNESS_OS_PRIVATE_KEY_HEX` /
+`WITNESS_OS_PRIVATE_KEY_FILE`); the public fingerprint registry is
+`~/.config/witness-os/registry.json` (or `WITNESS_OS_REGISTRY_FILE`).
+The legacy shared `~/.config/spike-d/` directory is refused before
+any read — key or registry, default, env-named, explicit, or via
+symlink — and the legacy `SPIKE_D_*` variables are ignored.
+Migration is `witness identity-init`, which mints a fresh distinct
+key; do not copy the old shared key. Attestations signed by that
+old key verify as `signed-untrusted-key` against the witness-os
+registry. Verification reports
 `signatureMode`: `unsigned`, `signed-untrusted-key` (valid signature,
 key not registered), `signed-trusted`, or `signed-invalid`
 (tampered/wrong key — fails closed; deny/unknown/stale still cannot
@@ -349,7 +358,7 @@ Read-only, by design and by enforcement:
   append, fail-soft; vendored `sqlite_backend` fallback only;
   standing ledger default + `read_verdicts`),
   `attestation` (offline in-toto/SLSA-shaped export + verification,
-  unsigned v1 / signed v2), `local_identity` (Spike D Ed25519 key,
+  unsigned v1 / signed v2), `local_identity` (distinct witness-os Ed25519 key, SEC-025,
   registry, sign/verify), `cli` (`witness <artifact>`,
   `witness verdicts`, `witness attest`, `witness verify-attestation`,
   `witness identity-init`).

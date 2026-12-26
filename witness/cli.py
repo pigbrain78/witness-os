@@ -10,7 +10,7 @@
             --config-sha256 HEX [--out FILE] [--allow-non-releasable] [--sign]
     witness verify-attestation FILE [--config-sha256 HEX]
             [--registry FILE] [--require-trusted]
-    witness identity-init [--label NAME]   (Spike D key ceremony, local only)
+    witness identity-init [--label NAME]   (distinct witness-os key ceremony, local only)
 
 Prints a human-readable report and the verdict JSON. Exit code:
 0 = a verdict was produced (approve, deny, or unknown — a deny is a
@@ -231,7 +231,7 @@ def _load_json_object(path: str, label: str) -> dict:
 
 def _main_attest(argv: List[str]) -> int:
     """`witness attest`: export an offline attestation (unsigned v1,
-    or signed v2 with --sign using the local Spike D identity)."""
+    or signed v2 with --sign using the local witness-os identity)."""
     p = argparse.ArgumentParser(
         prog="witness attest",
         description=(
@@ -254,7 +254,7 @@ def _main_attest(argv: List[str]) -> int:
         help="export deny/unknown/stale/blocked evidence as explicitly non-releasable",
     )
     p.add_argument("--sign", action="store_true",
-                   help="sign as v2 with the local identity (~/.config/spike-d/)")
+                   help="sign as v2 with the distinct local identity (~/.config/witness-os/; legacy spike-d refused, SEC-025)")
     p.add_argument("--signer-label", default="local-operator")
     args = p.parse_args(argv)
     try:
@@ -297,7 +297,7 @@ def _main_verify_attestation(argv: List[str]) -> int:
     p.add_argument("attestation", help="attestation JSON file")
     p.add_argument("--config-sha256", help="expected exact release config sha-256")
     p.add_argument("--registry", help="public-key registry JSON "
-                   "(default: ~/.config/spike-d/registry.json if present)")
+                   "(default: ~/.config/witness-os/registry.json if present; legacy spike-d refused, SEC-025)")
     p.add_argument("--require-trusted", action="store_true",
                    help="fail unless signatureMode is signed-trusted")
     args = p.parse_args(argv)
@@ -317,11 +317,14 @@ def _main_verify_attestation(argv: List[str]) -> int:
 
 
 def _main_identity_init(argv: List[str]) -> int:
-    """`witness identity-init`: explicit Spike D key ceremony.
+    """`witness identity-init`: explicit witness-os key ceremony.
 
-    Creates ~/.config/spike-d/identity.key (600, dir 700) and registers
-    the public key, or loads the existing key untouched. Prints only
-    the public fingerprint — never key material.
+    Mints a fresh distinct ~/.config/witness-os/identity.key (600,
+    dir 700) and registers the public key in
+    ~/.config/witness-os/registry.json, or loads the existing
+    witness-os key untouched. The legacy shared ~/.config/spike-d/
+    identity is refused, never copied (SEC-025). Prints only the
+    public fingerprint — never key material.
     """
     p = argparse.ArgumentParser(prog="witness identity-init")
     p.add_argument("--label", default="local-operator")

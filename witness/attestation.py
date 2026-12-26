@@ -4,8 +4,9 @@ The export is shaped like an in-toto Statement with an SLSA-flavoured
 predicate, so other tools can read it without learning Witness OS's
 private ledger format. Unsigned v1 remains the default and is
 unchanged: verification proves internal consistency and binding, not
-authorship. Spike D adds optional signed v2: an Ed25519 signature
-block (``witness.local_identity``, key outside any repo) over the
+authorship. Signed v2 adds an Ed25519 signature
+block (``witness.local_identity``, distinct witness-os key outside
+any repo, SEC-025) over the
 canonical attestation bytes. Verification modes are distinct and
 never silently upgraded: ``unsigned``, ``signed-untrusted-key``
 (signature valid, key not in the caller's registry),

@@ -1,6 +1,7 @@
-"""Spike D: local Ed25519 identity + signed attestation v2."""
+"""Local Ed25519 identity + signed attestation v2 (SEC-025)."""
 
 import copy
+import json
 import os
 import stat
 import sys
@@ -19,6 +20,7 @@ from witness.attestation import (  # noqa: E402
     sign_attestation,
     verify_attestation,
 )
+from witness import local_identity  # noqa: E402
 from witness.local_identity import (  # noqa: E402
     IdentityError,
     ensure_local_identity,
@@ -127,8 +129,8 @@ def test_sign_existing_unsigned_export(tmp_path):
 
 
 def test_key_ceremony_permissions_and_idempotence(tmp_path, monkeypatch):
-    key_path = tmp_path / "spike-d" / "identity.key"
-    registry_path = tmp_path / "spike-d" / "registry.json"
+    key_path = tmp_path / "witness-os" / "identity.key"
+    registry_path = tmp_path / "witness-os" / "registry.json"
     identity = ensure_local_identity("tester", key_path=key_path,
                                      registry_path=registry_path)
     assert stat.S_IMODE(key_path.stat().st_mode) == 0o600
@@ -140,8 +142,8 @@ def test_key_ceremony_permissions_and_idempotence(tmp_path, monkeypatch):
     assert registry[identity.fingerprint]["publicKeyHex"] == identity.public_key.hex()
     # Private seed is not in the registry.
     assert key_path.read_text().strip() not in registry_path.read_text()
-    monkeypatch.setenv("SPIKE_D_PRIVATE_KEY_FILE", str(key_path))
-    monkeypatch.delenv("SPIKE_D_PRIVATE_KEY_HEX", raising=False)
+    monkeypatch.setenv("WITNESS_OS_PRIVATE_KEY_FILE", str(key_path))
+    monkeypatch.delenv("WITNESS_OS_PRIVATE_KEY_HEX", raising=False)
     assert load_identity().fingerprint == identity.fingerprint
     os.chmod(key_path, 0o644)
     with pytest.raises(IdentityError, match="chmod 600"):
@@ -149,8 +151,8 @@ def test_key_ceremony_permissions_and_idempotence(tmp_path, monkeypatch):
 
 
 def test_missing_key_fails_honestly(tmp_path, monkeypatch):
-    monkeypatch.delenv("SPIKE_D_PRIVATE_KEY_HEX", raising=False)
-    monkeypatch.setenv("SPIKE_D_PRIVATE_KEY_FILE", str(tmp_path / "nope.key"))
+    monkeypatch.delenv("WITNESS_OS_PRIVATE_KEY_HEX", raising=False)
+    monkeypatch.setenv("WITNESS_OS_PRIVATE_KEY_FILE", str(tmp_path / "nope.key"))
     with pytest.raises(IdentityError, match="key ceremony"):
         load_identity()
 
@@ -167,3 +169,113 @@ def test_signature_block_domain_separation():
     tampered["signature"] = "00" * 64
     assert verify_signature_block(tampered, "domain-a", {"x": 1})["mode"] == \
         "signed-invalid"
+
+
+# --- SEC-025: distinct witness-os identity, legacy spike-d refused ---
+
+def _sec025_dirs(tmp_path, monkeypatch):
+    """Point default/legacy dirs at tmp; legacy holds unreadable
+    sentinels, so any read of them would fail differently (hex/JSON
+    parse) than the SEC-025 refusal."""
+    default_dir = tmp_path / "witness-os"
+    legacy_dir = tmp_path / "spike-d"
+    legacy_dir.mkdir(parents=True)
+    (legacy_dir / "identity.key").write_text("not-a-hex-seed\n")
+    os.chmod(legacy_dir / "identity.key", 0o600)
+    (legacy_dir / "registry.json").write_text("not json\n")
+    monkeypatch.setattr(local_identity, "DEFAULT_DIR", default_dir)
+    monkeypatch.setattr(local_identity, "LEGACY_SHARED_DIR", legacy_dir)
+    for var in ("WITNESS_OS_PRIVATE_KEY_HEX", "WITNESS_OS_PRIVATE_KEY_FILE",
+                "WITNESS_OS_REGISTRY_FILE"):
+        monkeypatch.delenv(var, raising=False)
+    return default_dir, legacy_dir
+
+
+def test_sec025_defaults_are_distinct_and_legacy_env_ignored(tmp_path, monkeypatch):
+    default_dir, legacy_dir = _sec025_dirs(tmp_path, monkeypatch)
+    monkeypatch.setenv("SPIKE_D_PRIVATE_KEY_FILE", str(legacy_dir / "identity.key"))
+    monkeypatch.setenv("SPIKE_D_REGISTRY_FILE", str(legacy_dir / "registry.json"))
+    monkeypatch.setenv("SPIKE_D_PRIVATE_KEY_HEX", "00" * 32)
+    assert local_identity.default_key_path() == default_dir / "identity.key"
+    assert local_identity.default_registry_path() == default_dir / "registry.json"
+    # No witness-os key yet: honest ceremony error, not the legacy
+    # sentinel parsed, not the legacy env seed used.
+    with pytest.raises(IdentityError, match="key ceremony"):
+        load_identity()
+    assert load_registry() == {}
+
+
+def test_sec025_legacy_dir_refused_before_read(tmp_path, monkeypatch):
+    default_dir, legacy_dir = _sec025_dirs(tmp_path, monkeypatch)
+    legacy_key = legacy_dir / "identity.key"
+    legacy_registry = legacy_dir / "registry.json"
+    # Env-named legacy key/registry.
+    monkeypatch.setenv("WITNESS_OS_PRIVATE_KEY_FILE", str(legacy_key))
+    with pytest.raises(IdentityError, match="SEC-025"):
+        load_identity()
+    monkeypatch.delenv("WITNESS_OS_PRIVATE_KEY_FILE")
+    monkeypatch.setenv("WITNESS_OS_REGISTRY_FILE", str(legacy_registry))
+    with pytest.raises(IdentityError, match="SEC-025"):
+        load_registry()
+    monkeypatch.delenv("WITNESS_OS_REGISTRY_FILE")
+    # Explicit legacy registry, and registration into it.
+    with pytest.raises(IdentityError, match="SEC-025"):
+        load_registry(legacy_registry)
+    with pytest.raises(IdentityError, match="SEC-025"):
+        register_public_key(generate_identity("x").public_key, "x",
+                            registry_path=legacy_registry)
+    # Ceremony aimed at the legacy key mints/overwrites nothing there.
+    with pytest.raises(IdentityError, match="SEC-025"):
+        ensure_local_identity("tester", key_path=legacy_key,
+                              registry_path=default_dir / "registry.json")
+    assert legacy_key.read_text() == "not-a-hex-seed\n"
+    # Ceremony with a legacy registry refuses before minting the key.
+    with pytest.raises(IdentityError, match="SEC-025"):
+        ensure_local_identity("tester", registry_path=legacy_registry)
+    assert not (default_dir / "identity.key").exists()
+    assert legacy_registry.read_text() == "not json\n"
+
+
+def test_sec025_symlink_into_legacy_dir_refused(tmp_path, monkeypatch):
+    default_dir, legacy_dir = _sec025_dirs(tmp_path, monkeypatch)
+    default_dir.mkdir(parents=True)
+    link = default_dir / "identity.key"
+    try:
+        link.symlink_to(legacy_dir / "identity.key")
+    except OSError:
+        pytest.skip("symlinks unavailable")
+    with pytest.raises(IdentityError, match="SEC-025"):
+        load_identity()
+    with pytest.raises(IdentityError, match="SEC-025"):
+        ensure_local_identity("tester")
+
+
+def test_sec025_identity_init_mints_fresh_distinct_key(tmp_path, monkeypatch, capsys):
+    default_dir, legacy_dir = _sec025_dirs(tmp_path, monkeypatch)
+    from witness import cli
+    assert cli.main(["identity-init", "--label", "tester"]) == 0
+    out = capsys.readouterr().out
+    report = json.loads(out)
+    key_path = default_dir / "identity.key"
+    registry_path = default_dir / "registry.json"
+    assert key_path.exists() and registry_path.exists()
+    assert stat.S_IMODE(key_path.stat().st_mode) == 0o600
+    assert stat.S_IMODE(default_dir.stat().st_mode) == 0o700
+    assert report["registry"] == str(registry_path)
+    assert report["fingerprint"] in load_registry(registry_path)
+    # Fresh mint, not a copy: legacy sentinel untouched, key material
+    # never printed.
+    assert (legacy_dir / "identity.key").read_text() == "not-a-hex-seed\n"
+    assert key_path.read_text().strip() not in out
+    # Idempotent: second ceremony loads the same witness-os key.
+    assert cli.main(["identity-init", "--label", "tester"]) == 0
+    assert json.loads(capsys.readouterr().out)["fingerprint"] == \
+        report["fingerprint"]
+    assert load_identity().fingerprint == report["fingerprint"]
+
+
+def test_sec025_ceremony_refuses_env_seed_shadowing(tmp_path, monkeypatch):
+    _sec025_dirs(tmp_path, monkeypatch)
+    monkeypatch.setenv("WITNESS_OS_PRIVATE_KEY_HEX", "00" * 32)
+    with pytest.raises(IdentityError, match="shadows"):
+        ensure_local_identity("tester")
